@@ -1,5 +1,6 @@
 from copy import deepcopy
 import asyncio
+from itertools import product
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -177,20 +178,28 @@ class ComparisonUiTests(unittest.IsolatedAsyncioTestCase):
             renderer.set_initial('a')
             self.assertFalse(renderer.generate.enabled)
             self.assertEqual(renderer.mode.value, 'initial')
+            self.assertFalse(renderer.use_add_modify.value)
+            self.assertTrue(renderer.use_add_modify.visible)
             self.assertTrue(renderer.delete.value)
             self.assertFalse(renderer.preserve.value)
             self.assertTrue(renderer.overwrite.value)
+            renderer.use_add_modify.set_value(True)
             renderer.mode.set_value('new')
             renderer.refresh()
+            self.assertTrue(renderer.use_add_modify.visible)
+            self.assertTrue(renderer.use_add_modify.value)
             self.assertTrue(renderer.generate.enabled)
             self.assertFalse(renderer.comparison_settings.visible)
             renderer.set_enabled(False)
             self.assertFalse(renderer.generate.enabled)
+            self.assertFalse(renderer.use_add_modify.enabled)
             renderer.set_enabled(True)
             renderer.set_initial(None)
             renderer.mode.set_value('initial')
             renderer.refresh()
             self.assertTrue(renderer.generate.enabled)
+            self.assertTrue(renderer.use_add_modify.visible)
+            self.assertTrue(renderer.use_add_modify.value)
             renderer.set_forms({})
             self.assertEqual(renderer.model.value, 'a')
             self.assertTrue(renderer.generate.enabled)
@@ -261,6 +270,40 @@ class ComparisonUiTests(unittest.IsolatedAsyncioTestCase):
                 dialog.submit(confirm)
                 await task
                 self.assertEqual(renderer.replace_commands.call_count, int(confirm))
+
+    async def test_add_modify_checkbox_substitutes_only_add_commands(self):
+        model = form('model', [field('A'), field('B', 'quantity')], recordLabelFieldId='id_B')
+        initial = form('initial', [field('A'), field('B')])
+        replacements = {'AddForm': 'AddModifyForm', 'AddField': 'AddModifyField'}
+        cases = [('new', None), ('initial', initial), ('initial', None)]
+        for (mode, source), checked in product(cases, (False, True)):
+            with self.subTest(mode=mode, has_initial=source is not None, checked=checked), \
+                    Client(ui.page('/')) as client, ui.column():
+                renderer = self.renderer()
+                renderer.set_forms({'model': 'Model'})
+                renderer.model.set_value('model')
+                renderer.mode.set_value(mode)
+                renderer.use_add_modify.set_value(checked)
+                renderer.refresh()
+                renderer.load_comparison.return_value = dict(model=model, initial=source,
+                                                             related={}, folder='/Archive')
+                with patch.object(renderer, '_map_fields', new=AsyncMock(return_value=[0, None])) as map_fields:
+                    task = asyncio.create_task(renderer._generate())
+                    await asyncio.sleep(0)
+                    dialog = next(e for e in client.elements.values() if isinstance(e, ui.dialog))
+                    dialog.submit(True)
+                    await task
+                    self.assertEqual(map_fields.await_count, int(source is not None))
+                renderer.load_comparison.assert_awaited_once_with('model', mode == 'new')
+                renderer.replace_commands.assert_called_once()
+                commands = renderer.replace_commands.call_args.args[0]
+                baseline = generate_commands(model, source, folder='/Archive',
+                                             options=ComparisonOptions(create_new=mode == 'new'))
+                expected = []
+                for command in baseline:
+                    name, opening, arguments = command.to_syntax().partition('(')
+                    expected.append((replacements.get(name, name) if checked else name) + opening + arguments)
+                self.assertEqual([command.to_syntax() for command in commands], expected)
 
     async def test_page_loads_saved_schemas_and_model_folder_and_applies_to_initial(self):
         from activity_manager.page import connection_page

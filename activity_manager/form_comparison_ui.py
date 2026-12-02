@@ -21,6 +21,8 @@ class FormComparisonRenderer:
                 with ui.column().classes('creator-parameter gap-1 rounded bg-slate-100 px-2 py-1 shrink-0'):
                     self.mode = ui.radio({'new': 'Create a new form', 'initial': 'Create from initial form'},
                                          value='initial', on_change=self.refresh).props('inline dense')
+                self.use_add_modify = ui.checkbox('Use Add or Modify commands', value=False).classes(
+                    'creator-parameter rounded bg-slate-100 px-2 py-1 whitespace-nowrap shrink-0').props('dense')
                 with ui.row().classes('items-center gap-3 flex-nowrap shrink-0') as self.comparison_settings:
                     self.delete = ui.checkbox('Delete fields not in model form', value=True)
                     self.preserve = ui.checkbox('Preserve initial form field order', value=False)
@@ -49,7 +51,7 @@ class FormComparisonRenderer:
 
     def refresh(self, _event=None):
         available = self.enabled and not self.generating
-        for control in (self.model, self.mode, self.delete, self.preserve, self.overwrite):
+        for control in (self.model, self.mode, self.use_add_modify, self.delete, self.preserve, self.overwrite):
             control.set_enabled(available)
         self.comparison_settings.set_visibility(self.mode.value == 'initial')
         self.generate.set_enabled(bool(available and self.model.value and not (
@@ -93,7 +95,8 @@ class FormComparisonRenderer:
         key = self.context_key()
         model_id = self.model.value
         options = ComparisonOptions(self.mode.value == 'new', self.delete.value,
-                                    self.preserve.value, self.overwrite.value)
+                                    self.preserve.value, self.overwrite.value,
+                                    use_add_modify=self.use_add_modify.value)
         self.generating = True
         self.status.set_text('Loading saved forms...')
         self.refresh()

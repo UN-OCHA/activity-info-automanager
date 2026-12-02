@@ -21,6 +21,7 @@ class ComparisonOptions:
     delete_unmatched: bool = True
     preserve_order: bool = False
     overwrite_missing: bool = True
+    use_add_modify: bool = False
 
 
 def comparison_fields(schema):
@@ -208,4 +209,10 @@ def generate_commands(model, initial=None, *, mapping=None, options=ComparisonOp
     label = next((field_selector(field) for field in model_fields if field.get('id') == label_id), '')
     syntax.append(ModifyFormCommand(True, new_name=initial['label'] if initial else None,
                                     record_label_field_id=label).to_syntax())
+    if options.use_add_modify:
+        # Keep the generated add arguments, including their normalized values.
+        replacements = {'AddForm': 'AddModifyForm', 'AddField': 'AddModifyField'}
+        for index, command in enumerate(syntax):
+            name, opening, arguments = command.partition('(')
+            syntax[index] = replacements.get(name, name) + opening + arguments
     return parse_command_text('\n'.join(syntax))
