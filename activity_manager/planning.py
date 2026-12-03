@@ -19,7 +19,6 @@ class ActionKind(StrEnum):
     FORM_DELETE = 'form_delete'
     FORM_CREATE = 'form_create'
     FORM_SCHEMA_UPDATE = 'form_schema_update'
-    PERSISTED_FIELD_DELETE = 'persisted_field_delete'
     DATABASE_RESOURCE_PATCH = 'database_resource_patch'
 
 
@@ -144,7 +143,6 @@ class ApiAction:
     subjects: tuple[ResourceKey, ...] = ()
     start_member_ids: tuple[str, ...] = ()
     created_member_ids: tuple[str, ...] = ()
-    deleted_member_id: str | None = None
     prerequisites: tuple[MemberRef, ...] = ()
     read_set: tuple[Footprint, ...] = ()
     write_set: tuple[Footprint, ...] = ()
@@ -159,6 +157,13 @@ class ApiAction:
         for name in ('application_ids', 'effect_ids', 'dependency_ids', 'subjects', 'start_member_ids',
                      'created_member_ids', 'prerequisites', 'read_set', 'write_set', 'patches', 'warnings', 'projections', 'deleted_forms'):
             object.__setattr__(self, name, tuple(getattr(self, name)))
+
+    @property
+    def deleted_member_ids(self):
+        if self.kind != ActionKind.FORM_SCHEMA_UPDATE:
+            return ()
+        remaining = set(_members(self.after))
+        return tuple(identity for identity in _members(self.before) if identity not in remaining)
 
     @property
     def is_noop(self):
@@ -448,7 +453,7 @@ class PlanBuilder:
             return False
         return True
 
-    def _new_action(self, effect, kind, *, deleted=None, dependencies=()):
+    def _new_action(self, effect, kind, *, dependencies=()):
         predecessor = self._last_action(effect.key)
         dependencies = _unique((*((predecessor,) if predecessor else ()), *dependencies))
         self._action_sequence += 1
@@ -458,10 +463,9 @@ class PlanBuilder:
         action = ApiAction(action_id, kind, group_id, effect.key, effect.before, effect.after,
             (effect.application_id,), (effect.effect_id,), dependencies,
             tuple(getattr(effect, 'subjects', ())) or (effect.key,),
-            start_member_ids=_members(effect.before), deleted_member_id=deleted,
+            start_member_ids=_members(effect.before),
             prerequisites=effect.prerequisites,
             recovery_capability=('form_deletion_compensation' if kind == ActionKind.FORM_CREATE else
-                                 'field_restoration_compensation' if deleted else
                                  'owned_properties_compensation' if kind == ActionKind.DATABASE_RESOURCE_PATCH else
                                  'metadata_compensation'),
             warnings=())
@@ -498,35 +502,27 @@ class PlanBuilder:
         before, after = _members(effect.before), _members(effect.after)
         removed = tuple(identity for identity in before if identity not in after)
         added = tuple(identity for identity in after if identity not in before)
-        if len(removed) > 1:
-            raise PlanError('Persisted field deletions must be staged one field at a time.')
         action = self._candidate(effect.key, ActionKind.FORM_CREATE) or self._candidate(effect.key, ActionKind.FORM_SCHEMA_UPDATE)
+        removed_refs = tuple(MemberRef(effect.key, identity) for identity in removed)
+        if action is not None and removed_refs:
+            index = self._candidates[(action.key, action.kind)]
+            removed_members = set(removed_refs)
+            if any(not removed_members.isdisjoint(item.prerequisites)
+                   for item in self._actions[index + 1:] if not item.is_noop):
+                self._seal('explicit_prerequisite_boundary')
+                action = None
+
         dependencies = self._dependencies(effect, action)
-        if removed:
-            identity = removed[0]
-            ref = MemberRef(effect.key, identity)
-            own_creation = (action is not None and identity in action.created_member_ids
-                            and identity not in action.start_member_ids)
-            required_elsewhere = any(ref in item.prerequisites for item in self._actions if not item.is_noop)
-            if not (own_creation and not required_elsewhere and self._can_extend(action, effect, dependencies)):
-                self._seal('persisted_field_delete')
-                dependencies = self._dependencies(effect)
-                origin = self._origins.get(ref)
-                if origin and origin.creator_action_id:
-                    dependencies = _unique((*dependencies, origin.creator_action_id))
-                action = self._new_action(effect, ActionKind.PERSISTED_FIELD_DELETE,
-                                          deleted=identity, dependencies=dependencies)
-                if added:
-                    raise PlanError('A deletion effect cannot also create fields.')
-                full = Footprint(effect.key, whole_resource=True)
-                action = replace(action, read_set=(full, *self._requirement_footprints(action)),
-                                 write_set=(replace(full, phase='after'),))
-                self._replace_action(action)
-                self._seal('after_persisted_field_delete')
-                return
         if action is not None and not self._can_extend(action, effect, dependencies):
             self._seal('explicit_prerequisite_boundary')
             action = None
+            dependencies = self._dependencies(effect)
+        creators = []
+        for ref in removed_refs:
+            creator = self._origins[ref].creator_action_id
+            if creator and (action is None or creator != action.action_id):
+                creators.append(creator)
+        dependencies = _unique((*dependencies, *creators))
         if action is None:
             action = self._new_action(effect, ActionKind.FORM_CREATE if effect.creation else ActionKind.FORM_SCHEMA_UPDATE, dependencies=dependencies)
         else:
@@ -537,6 +533,8 @@ class PlanBuilder:
                 raise PlanError('A removed member identity cannot be reused.')
             self._origins[ref] = MemberProvenance(ref, action.action_id, effect.application_id)
         action = replace(action, created_member_ids=_unique((*action.created_member_ids, *added)))
+        if action.deleted_member_ids:
+            action = replace(action, recovery_capability='field_restoration_compensation')
         full = Footprint(effect.key, whole_resource=True)
         projected_reads = tuple(f for p in action.projections for f in p.footprints)
         action = replace(action, read_set=(full, *self._requirement_footprints(action), *projected_reads),

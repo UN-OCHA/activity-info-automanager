@@ -79,11 +79,11 @@ def action_summaries(plan, database_names=None):
             operation, scope = 'Update form structure', form_name(action.before)
             if action.before.payload.schema.get('label') != action.after.payload.schema.get('label'):
                 scope += ' → ' + form_name(action.after)
-        elif action.kind == ActionKind.PERSISTED_FIELD_DELETE:
-            field = next((field for field in action.before.payload.schema['elements']
-                          if field['id'] == action.deleted_member_id), {})
-            operation = 'Delete field'
-            scope = form_name(action.before) + ' → ' + (field.get('label') or field.get('code') or 'Unnamed field')
+            if reviewed.deletions:
+                deleted = set(reviewed.deletions)
+                names = [field.get('label') or field.get('code') or 'Unnamed field'
+                         for field in action.before.payload.schema['elements'] if field['id'] in deleted]
+                scope += ' (delete ' + ', '.join(names) + ')'
         elif action.kind == ActionKind.FORM_DELETE:
             operation = 'Delete forms'
             scope = ', '.join(form_name(state) for state in action.deleted_forms)

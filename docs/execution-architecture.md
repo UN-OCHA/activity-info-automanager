@@ -55,8 +55,10 @@ underlining, without changing canonical payloads or IDs mode.
 
 Apply is command-first across forms. Compatible schema effects may accumulate as
 form-first writes. This accepted batching limitation does not imply arbitrary
-cross-form read/write consistency. Explicit prerequisites, endpoint/scope boundaries
-and deletion boundaries constrain grouping; there is no general dependency graph.
+cross-form read/write consistency. Explicit prerequisites, endpoint and scope
+boundaries, and form deletion boundaries constrain grouping. DeleteField effects,
+including multiple pattern matches, can share a schema write with compatible
+AddField, ModifyField, and MoveField effects on the same form.
 Resource moves precede later schema edits and may batch compatible entries.
 MoveForm and ModifyForm require currentForm. With true, they use the current form
 or set of forms and retain that context. With false, they clear the previous form
@@ -117,12 +119,24 @@ preflight, immediate checks, post-write classification and recovery use the form
 schema. Local database label projections are not execution evidence.
 
 RollbackLast skips proven unchanged attempts. RollbackAll reverses applicable
-actions. Unknown outcomes reconcile first; divergent outcomes do not establish
-ownership, even if a later read matches the divergent state. Concurrent changes,
-unknown preconditions or failed/unverified compensation stop recovery. Reported
-recovery errors also stop, retaining read-back evidence. Forward and recovery
-histories are separate immutable values; reports never fill unknown state with an
-intended payload. Caches can be cleared without altering retained plans or reports.
+actions. Unknown outcomes reconcile first. A divergent form schema update can
+roll back when the immediate pre-write schema and the requested schema explain
+the read-back, including partial application of requested deletions. A field
+targeted for deletion may be absent or retain its original definition. Missing
+fields outside the requested deletions and other unexplained changes block
+recovery. The same field identity, property, and placement checks apply to all
+schema updates.
+
+Each schema batch is one rollback unit. Recovery rechecks the observed state,
+writes the immediate pre-write schema through `POST /form/{form_id}/schema`,
+and verifies the restored schema by read-back. Deleted fields return with
+their original IDs. The user confirmed that record values reappear after field
+restoration. Automated tests verify schema restoration with mocked writes.
+
+Concurrent changes, unknown preconditions, and failed or unverified compensation
+stop recovery. Reported recovery errors also stop, retaining read-back evidence.
+Forward and recovery histories are separate immutable values and retain unknown
+states explicitly. Caches can be cleared without altering retained plans or reports.
 
 Schema replacement compares the schema using its established defaults/equivalence.
 Resource patches compare owned properties with strict presence/type semantics and
@@ -203,8 +217,9 @@ compensation, and after verified compensation or a proven unchanged attempt.
 Execute includes immediate predecessor checks, write and read-back. Continue only
 advances the gate; End releases the existing finalization path. Forced rollback
 uses the existing rollback-all journal traversal and permanently leaves forward
-execution. Unresolved, divergent or concurrent outcomes retain existing recovery
-blocks. After a rollback pause, state is checked again before compensation.
+execution. Normal and step-by-step execution share the same recovery checks,
+including partial schema write recognition. After a rollback pause, the Executor
+checks state again before compensation.
 Stop closes the modal immediately and stops at the next safe boundary; an in-flight
 write completes its read-back. The page then flushes cached reads and reloads the
 form list and selected schema. No independent execution or recovery loop lives in
@@ -213,8 +228,9 @@ require an attributed receipt and cannot be known before the deletion is execute
 
 
 Execution confirmation lists numbered API actions with standard labels (Create
-form, Update form structure, Delete field, Move forms, Delete forms) and named
-resource scopes. Renames show old and new names; moves show destination names.
+form, Update form structure, Move forms, Delete forms) and named resource scopes.
+Schema updates list deleted field names. Renames show old and new names, and
+moves show destination names.
 Confirmation has no JSON payload, resource IDs or authored-command indexes. The
 step-by-step request inspector retains URLs and payloads.
 

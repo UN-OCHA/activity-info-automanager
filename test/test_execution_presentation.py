@@ -14,14 +14,15 @@ def form(identity, label, database='db'):
 
 def reviewed(kind, before, after=None, **kwargs):
     kwargs.setdefault('deleted_forms', ())
-    return NS(action=NS(kind=kind, before=before, after=after or before, **kwargs), destinations=())
+    deletions = kwargs.pop('deletions', ())
+    return NS(action=NS(kind=kind, before=before, after=after or before, **kwargs), destinations=(), deletions=deletions)
 
 
 class ConfirmationSummaryTests(unittest.TestCase):
     def test_action_types_and_named_scopes_without_identifiers(self):
         a = form('secret-form-id', 'Household Survey')
         b = form('secret-other-id', 'Participant Register')
-        deleted = reviewed(ActionKind.PERSISTED_FIELD_DELETE, b, deleted_member_id='secret-field-id')
+        deleted = reviewed(ActionKind.FORM_SCHEMA_UPDATE, b, deletions=('secret-field-id',))
         deletion = reviewed(ActionKind.FORM_DELETE, a, deleted_forms=(a, b))
         resources = NS(key=NS(identity='secret-database-id'), payload=NS(entries={
             'secret-form-id': {'label': 'Monthly Report'},
@@ -35,7 +36,7 @@ class ConfirmationSummaryTests(unittest.TestCase):
         text = confirmation_summary(plan)
         self.assertIn('1. Create form \u2014 Household Survey', text)
         self.assertIn('2. Update form structure \u2014 Participant Register', text)
-        self.assertIn('3. Delete field \u2014 Participant Register \u2192 Age', text)
+        self.assertIn('3. Update form structure \u2014 Participant Register (delete Age)', text)
         self.assertIn('4. Move forms \u2014 Monthly Report \u2192 Archived Reports', text)
         self.assertIn('5. Delete forms \u2014 Household Survey, Participant Register', text)
         self.assertNotIn('secret-', text)

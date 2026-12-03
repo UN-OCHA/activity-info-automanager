@@ -9,7 +9,7 @@ from copy import deepcopy
 from uuid import uuid4
 import secrets
 
-from .action_handlers import PersistedFieldDeleteHandler, SchemaHandler, ResourceHandler, AddFormHandler, DeleteFormHandler
+from .action_handlers import SchemaHandler, ResourceHandler, AddFormHandler, DeleteFormHandler
 from .immutable import freeze
 from .planning import ActionKind, PlanError
 from .resource_state import FormPayload, DatabaseResourcesPayload, ResourceKey
@@ -133,7 +133,6 @@ def materialize_plan(candidate, binding, *, related_schemas=None, reference_defa
         actions.append(replace(action, before=before, after=after, projections=action.projections if action.kind == ActionKind.FORM_CREATE else (),
             start_member_ids=tuple(mapped(owner, value) for value in action.start_member_ids),
             created_member_ids=tuple(mapped(owner, value) for value in action.created_member_ids),
-            deleted_member_id=mapped(owner, action.deleted_member_id),
             prerequisites=tuple(member(ref) for ref in action.prerequisites),
             read_set=tuple(replace(f, member_id=mapped(f.key.identity, f.member_id)) for f in action.read_set if action.kind == ActionKind.FORM_CREATE or f.key not in projection_keys),
             write_set=tuple(replace(f, member_id=mapped(f.key.identity, f.member_id)) for f in action.write_set if action.kind == ActionKind.FORM_CREATE or f.key not in projection_keys)))
@@ -218,10 +217,10 @@ def materialize_plan(candidate, binding, *, related_schemas=None, reference_defa
                 tuple((patch.member_id, patch.after_value) for patch in action.patches if patch.property_name == 'parentId'),
                 tuple(key.identity for key in action.subjects) if action.kind == ActionKind.FORM_DELETE else (), action.recovery_capability))
             continue
-        handler = (AddFormHandler if action.kind == ActionKind.FORM_CREATE else PersistedFieldDeleteHandler if action.kind == ActionKind.PERSISTED_FIELD_DELETE else SchemaHandler)(
+        handler = (AddFormHandler if action.kind == ActionKind.FORM_CREATE else SchemaHandler)(
             None, related_schemas=related, reference_defaults=reference_defaults)
         reviewed.append(ReviewedAction(action, handler.encode_write(action), (),
-            (action.deleted_member_id,) if action.deleted_member_id else (), action.recovery_capability))
+            action.deleted_member_ids, action.recovery_capability))
     for action in actions:
         if isinstance(action.after.payload, FormPayload):
             materialized_related[action.key.identity] = action.after.payload.to_dict()

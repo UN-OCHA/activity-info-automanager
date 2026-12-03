@@ -44,7 +44,7 @@ class SchemaHandler:
                                thaw(self.related), thaw(self.defaults))
 
     def encode_write(self, action):
-        if action.kind not in (ActionKind.FORM_SCHEMA_UPDATE, ActionKind.PERSISTED_FIELD_DELETE):
+        if action.kind != ActionKind.FORM_SCHEMA_UPDATE:
             raise PlanError('This handler accepts schema actions only.')
         if not isinstance(action.after.payload, FormPayload):
             raise PlanError('Schema action requires a form payload.')
@@ -57,17 +57,6 @@ class SchemaHandler:
 
     def recovery_request(self, action, preimage):
         return SchemaRequest(preimage.key.identity, preimage.payload.to_dict())
-
-
-class PersistedFieldDeleteHandler(SchemaHandler):
-    def encode_write(self, action):
-        if action.kind != ActionKind.PERSISTED_FIELD_DELETE or not action.deleted_member_id:
-            raise PlanError('A persisted deletion requires its identified field.')
-        before = {field['id'] for field in action.before.payload.schema['elements']}
-        after = {field['id'] for field in action.after.payload.schema['elements']}
-        if before - after != {action.deleted_member_id}:
-            raise PlanError('A persisted deletion must remove exactly its identified field.')
-        return super().encode_write(action)
 
 
 @dataclass(frozen=True)

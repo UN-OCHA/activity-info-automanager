@@ -6,10 +6,10 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 from activity_manager.api import ActivityInfoService
-from activity_manager.action_handlers import SchemaHandler, PersistedFieldDeleteHandler, compare_resource_footprints
+from activity_manager.action_handlers import SchemaHandler, compare_resource_footprints
 from activity_manager.confirmed_plan import AttemptBinding, materialize_plan
 from activity_manager.endpoint_evidence import FailureKind, Observation
-from activity_manager.planning import Footprint, PlanBuilder, PlanError
+from activity_manager.planning import Footprint, PlanBuilder
 from activity_manager.resource_state import Existence, ResourceKey
 from activity_manager.immutable import thaw
 from test.test_planning import database_state, resource_effect, schema_state, schema_effect
@@ -95,18 +95,16 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.receipt.version, '42')
         self.assertEqual(result.receipt.body['database']['version'], '42')
 
-    def test_schema_equivalence_and_explicit_deletion_contract(self):
+    def test_schema_equivalence_when_an_update_removes_a_field(self):
         builder = PlanBuilder()
         before = schema_state(fields=[field('x')])
         builder.add(schema_effect(before, [], 'delete'))
         action = builder.snapshot().actions[0]
-        handler = PersistedFieldDeleteHandler(self.service)
+        handler = SchemaHandler(self.service)
         self.assertEqual(handler.encode_write(action).schema['elements'], ())
         changed_version = replace(action.after, server_version='new')
         observation = Observation(action.key, Existence.PRESENT, changed_version)
         self.assertTrue(handler.compare(action.after, observation).matches)
-        with self.assertRaises(PlanError):
-            handler.encode_write(replace(action, deleted_member_id='other'))
 
     def test_resource_comparison_uses_owned_properties_and_strict_presence_types(self):
         before = database_state()

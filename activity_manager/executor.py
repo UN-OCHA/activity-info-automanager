@@ -9,7 +9,7 @@ import asyncio
 from datetime import datetime, timezone
 from enum import StrEnum
 
-from .action_handlers import AddFormHandler, SchemaHandler, PersistedFieldDeleteHandler, ResourceHandler, DeleteFormHandler, compare_resource_footprints
+from .action_handlers import AddFormHandler, SchemaHandler, ResourceHandler, DeleteFormHandler, compare_resource_footprints
 from .endpoint_evidence import EndpointFailure, FailureKind, Observation, WriteEvidence
 from .immutable import thaw
 from .execution_presentation import recovery_console_message
@@ -99,7 +99,7 @@ class Executor:
             return DeleteFormHandler(self.service, action)
         if action.kind == ActionKind.DATABASE_RESOURCE_PATCH:
             return ResourceHandler(self.service, action)
-        cls = AddFormHandler if action.kind == ActionKind.FORM_CREATE else PersistedFieldDeleteHandler if action.kind == ActionKind.PERSISTED_FIELD_DELETE else SchemaHandler
+        cls = AddFormHandler if action.kind == ActionKind.FORM_CREATE else SchemaHandler
         return cls(self.service, related_schemas=thaw(self.plan.related_schemas),
                    reference_defaults=thaw(self.plan.reference_defaults))
 
@@ -120,7 +120,6 @@ class Executor:
                 ActionKind.FORM_DELETE: 'Deleted and verified',
                 ActionKind.FORM_CREATE: 'Created and verified',
                 ActionKind.FORM_SCHEMA_UPDATE: 'Updated and verified',
-                ActionKind.PERSISTED_FIELD_DELETE: 'Field deletion verified',
                 ActionKind.DATABASE_RESOURCE_PATCH: 'Moved and verified',
             }[action.kind]
         return {

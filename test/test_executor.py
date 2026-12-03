@@ -261,6 +261,59 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report.journal[0].reviewed.action.warnings, ())
         self.assertEqual(report.journal[0].reviewed.deletions, ('original',))
 
+    async def test_mixed_schema_batch_and_partial_deletion_recovery(self):
+        initial = schema_state(fields=[field('delete-one'), field('delete-two'), field('keep')])
+        builder = PlanBuilder()
+        builder.observe([BaselineEvidence(initial.key, Existence.PRESENT, initial)])
+        first = schema_effect(initial, [field('delete-two'), field('keep')], 'delete-one')
+        second = schema_effect(first.after, [field('keep')], 'delete-two')
+        final = schema_effect(second.after, [dict(field('keep'), label='Renamed'), field('added')], 'edit')
+        for effect in (first, second, final):
+            builder.add(effect)
+        candidate = builder.snapshot()
+        binding = AttemptBinding('evaluation', {'source': 'a'}, 'session')
+        original = initial.payload.to_dict()
+        target = final.after.payload.to_dict()
+
+        for outcome in ('complete', 'partial', 'unexpected-removal', 'unexpected-edit'):
+            with self.subTest(outcome=outcome):
+                attempt = ConfirmationAttempt(candidate, binding)
+                attempt.confirm(attempt.plan.attempt_id, binding, candidate)
+                service = MemoryEvidenceService({'a': initial})
+                if outcome != 'complete':
+                    commit = service.write_schema_evidence
+
+                    async def write(identity, schema):
+                        receipt = await commit(identity, schema)
+                        if len(service.writes) == 1:
+                            retained = deepcopy(original['elements'][1])
+                            if outcome == 'unexpected-edit':
+                                retained['label'] = 'Concurrent edit'
+                            actual = service.schemas[identity]
+                            actual['elements'].insert(0, retained)
+                            if outcome == 'unexpected-removal':
+                                actual['elements'].pop(1)
+                        return receipt
+
+                    service.write_schema_evidence = write
+
+                report = await Executor(service).execute(attempt, binding, candidate,
+                                                         AsyncMock(return_value='rollback_last'))
+                entry, = report.journal
+                self.assertEqual(entry.reviewed.deletions, ('delete-one', 'delete-two'))
+                self.assertEqual(service.writes[0], ('a', target))
+                if outcome == 'complete':
+                    self.assertEqual(report.status, 'success')
+                    self.assertEqual(len(service.writes), 1)
+                elif outcome == 'partial':
+                    self.assertEqual(entry.outcome, Outcome.DIVERGENT)
+                    self.assertEqual(report.status, 'rolled_back_last')
+                    self.assertEqual(service.writes[1:], [('a', original)])
+                    self.assertEqual(service.schemas['a'], original)
+                else:
+                    self.assertEqual(report.status, 'recovery_blocked')
+                    self.assertEqual(len(service.writes), 1)
+
     async def test_final_report_and_preimages_cannot_be_changed_by_cache_or_service_edits(self):
         report, service, _, _ = await self.run_plan()
         service.schemas['a']['label'] = 'Later'

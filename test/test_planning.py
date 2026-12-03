@@ -52,7 +52,7 @@ def resource_effect(before, changes, label, **kwargs):
 
 
 class PlanBuilderTests(unittest.TestCase):
-    def test_temporary_field_from_an_earlier_action_requires_persisted_deletion(self):
+    def test_field_deleted_after_an_endpoint_boundary_retains_creator_dependency(self):
         builder = PlanBuilder(active_form=ResourceKey.form('a'))
         initial = schema_state()
         add_x = schema_effect(initial, [field('pending-field:x')], 'add-x')
@@ -67,14 +67,14 @@ class PlanBuilderTests(unittest.TestCase):
         plan = builder.snapshot()
         self.assertEqual([action.kind for action in plan.actions], [
             ActionKind.FORM_SCHEMA_UPDATE, ActionKind.DATABASE_RESOURCE_PATCH,
-            ActionKind.FORM_SCHEMA_UPDATE, ActionKind.PERSISTED_FIELD_DELETE])
-        self.assertEqual(plan.actions[-1].deleted_member_id, 'pending-field:x')
+            ActionKind.FORM_SCHEMA_UPDATE])
+        self.assertEqual(plan.actions[-1].deleted_member_ids, ('pending-field:x',))
         self.assertIn('pending-field:x', plan.actions[2].start_member_ids)
         self.assertNotIn('pending-field:x', plan.actions[2].created_member_ids)
         self.assertEqual(next(row.creator_action_id for row in plan.member_provenance
                               if row.member == MemberRef(initial.key, 'pending-field:x')), creator)
         self.assertIn(creator, plan.actions[-1].dependency_ids)
-        self.assertEqual(plan.actions[-1].before, add_y.after)
+        self.assertEqual(plan.actions[-1].before, add_x.after)
         self.assertEqual(plan.actions[-1].recovery_capability, 'field_restoration_compensation')
 
     def test_pending_prefix_in_a_baseline_does_not_prove_same_action_creation(self):
@@ -83,8 +83,8 @@ class PlanBuilderTests(unittest.TestCase):
         builder.observe([BaselineEvidence(initial.key, Existence.PRESENT, initial)])
         builder.add(schema_effect(initial, [], 'delete'))
         action = builder.snapshot().actions[0]
-        self.assertEqual(action.kind, ActionKind.PERSISTED_FIELD_DELETE)
-        self.assertEqual(action.deleted_member_id, 'pending-field:persisted')
+        self.assertEqual(action.kind, ActionKind.FORM_SCHEMA_UPDATE)
+        self.assertEqual(action.deleted_member_ids, ('pending-field:persisted',))
         self.assertIsNone(builder.snapshot().member_provenance[0].creator_action_id)
 
     def test_same_action_add_delete_eliminates_write_without_mutating_old_plan(self):
@@ -106,7 +106,7 @@ class PlanBuilderTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             old.actions[0].after.payload.schema['elements'][0]['label'] = 'Mutation'
 
-    def test_persisted_deletions_are_isolated_and_later_edits_use_their_result(self):
+    def test_deletions_and_later_addition_share_a_schema_action(self):
         initial = schema_state(fields=[field('x'), field('y')])
         builder = PlanBuilder(active_form=initial.key)
         delete_x = schema_effect(initial, [field('y')], 'delete-x')
@@ -115,13 +115,12 @@ class PlanBuilderTests(unittest.TestCase):
         builder.add(delete_y)
         added = schema_effect(delete_y.after, [field('pending-field:z')], 'add-z')
         builder.add(added)
-        actions = builder.snapshot().actions
-        self.assertEqual([action.kind for action in actions],
-                         [ActionKind.PERSISTED_FIELD_DELETE] * 2 + [ActionKind.FORM_SCHEMA_UPDATE])
-        self.assertEqual([action.deleted_member_id for action in actions], ['x', 'y', None])
-        self.assertEqual(actions[-1].before, delete_y.after)
-        self.assertEqual(actions[1].dependency_ids, (actions[0].action_id,))
-        self.assertEqual(len({action.group_id for action in actions}), 3)
+        action, = builder.snapshot().actions
+        self.assertEqual(action.kind, ActionKind.FORM_SCHEMA_UPDATE)
+        self.assertEqual(action.deleted_member_ids, ('x', 'y'))
+        self.assertEqual(action.before, initial)
+        self.assertEqual(action.after, added.after)
+        self.assertEqual(action.application_ids, ('delete-x', 'delete-y', 'add-z'))
 
     def test_adjacent_database_patches_batch_owned_properties_and_preserve_other_data(self):
         initial = database_state()
@@ -222,9 +221,9 @@ class PlanBuilderTests(unittest.TestCase):
         actions = builder.snapshot().actions
         self.assertEqual([action.kind for action in actions],
                          [ActionKind.FORM_SCHEMA_UPDATE, ActionKind.FORM_SCHEMA_UPDATE,
-                          ActionKind.PERSISTED_FIELD_DELETE])
+                          ActionKind.FORM_SCHEMA_UPDATE])
         self.assertEqual(actions[1].dependency_ids, (actions[0].action_id,))
-        self.assertEqual(actions[-1].deleted_member_id, 'new-a')
+        self.assertEqual(actions[-1].deleted_member_ids, ('new-a',))
 
     def test_unknown_explicit_prerequisite_or_identity_reuse_does_not_mutate_plan(self):
         builder = PlanBuilder()
@@ -301,26 +300,34 @@ class PlanApplierTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(engine.results[-1].applications, ())
         self.assertEqual(len(engine.candidate_plan.application_order), 2)
 
-    async def test_local_creation_elimination_and_persisted_delete_boundaries(self):
+    async def test_local_creation_elimination_with_a_mixed_schema_update(self):
         source = form('a', 'A', elements=[field('persisted', 'old')])
         engine = await self.evaluate(source,
             'AddField(fieldCode="temp", label="Temporary")\nDeleteField(fieldCode="temp")\n'
             'DeleteField(fieldCode="old")\nAddField(fieldCode="after", label="After")')
-        plan = engine.candidate_plan
-        self.assertEqual([action.kind for action in plan.actions],
-                         [ActionKind.PERSISTED_FIELD_DELETE, ActionKind.FORM_SCHEMA_UPDATE])
-        self.assertEqual(engine.results[0].applications[0].action_ids, ())
-        self.assertEqual(engine.results[1].applications[0].action_ids, ())
-        self.assertEqual(plan.actions[0].deleted_member_id, 'persisted')
-        self.assertEqual(plan.actions[1].before.payload.schema['elements'], ())
-        self.assertEqual(len(plan.omitted_actions), 1)
+        action, = engine.candidate_plan.actions
+        self.assertEqual(action.kind, ActionKind.FORM_SCHEMA_UPDATE)
+        self.assertEqual(action.deleted_member_ids, ('persisted',))
+        self.assertEqual([field['code'] for field in action.after.payload.schema['elements']], ['after'])
+        self.assertTrue(all(result.applications[0].action_ids == (action.action_id,) for result in engine.results))
 
-    async def test_persisted_field_pattern_deletion_is_one_action_per_application(self):
-        source = form('a', 'A', elements=[field('one', 'f_one'), field('two', 'f_two')])
-        engine = await self.evaluate(source, 'DeleteField(fieldPattern="f_.*")')
-        self.assertEqual([action.deleted_member_id for action in engine.candidate_plan.actions], ['one', 'two'])
-        self.assertEqual(len(engine.results[0].applications), 2)
-        self.assertTrue(all(len(application.action_ids) == 1 for application in engine.results[0].applications))
+    async def test_pattern_deletion_batches_with_add_modify_and_move(self):
+        source = form('a', 'A', elements=[
+            field('one', 'f_one'), field('two', 'f_two'), field('keep', 'keep'), field('other', 'other')])
+        engine = await self.evaluate(source,
+            'AddField(fieldCode="new", label="New")\n'
+            'DeleteField(fieldPattern="f_.*")\n'
+            'ModifyField(fieldCode="keep", fieldType="FREE_TEXT", fieldVariant="text", label="Renamed")\n'
+            'MoveField(fieldCode="keep", position="End")')
+        action, = engine.candidate_plan.actions
+        self.assertEqual(action.deleted_member_ids, ('one', 'two'))
+        elements = action.after.payload.schema['elements']
+        self.assertEqual([field['code'] for field in elements], ['other', 'new', 'keep'])
+        self.assertEqual(elements[-1]['label'], 'Renamed')
+        self.assertEqual(len(engine.results[1].applications), 2)
+        self.assertEqual(len(action.application_ids), 5)
+        self.assertTrue(all(application.action_ids == (action.action_id,)
+                            for result in engine.results for application in result.applications))
 
     async def test_plan_and_display_snapshots_survive_later_action_extension(self):
         saved = []

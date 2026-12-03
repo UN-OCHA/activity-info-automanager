@@ -171,8 +171,8 @@ def schemas_match(left: FormSchema, right: FormSchema, related_schemas=None, ref
 def unexpected_schema_changes(before, requested, observed):
     """Find changes a partial schema update cannot explain.
 
-    Use exact values for recovery attribution. Nested lists are atomic, and
-    an existing field must remain present in an ordinary update.
+    Use exact values for recovery attribution. Nested lists are atomic.
+    A field targeted for deletion may be absent or retain its original definition.
     """
     missing = object()
     paths = []
@@ -212,7 +212,10 @@ def unexpected_schema_changes(before, requested, observed):
         old = old_fields.get(field_id, missing)
         target = target_fields.get(field_id, missing)
         actual = actual_fields.get(field_id, missing)
-        if old is not missing and actual is missing:
+        if old is not missing and target is missing:
+            if actual is not missing and not same(old, actual):
+                paths.append(path)
+        elif old is not missing and actual is missing:
             paths.append(path)
         elif (old is missing and target is not missing and actual is not missing
               and not same(actual.get('type', missing), target.get('type', missing))):
@@ -228,11 +231,11 @@ def unexpected_schema_changes(before, requested, observed):
         paths.append('$["elements"] (existing field order)')
 
     # Each observed addition must have the requested position relative to the
-    # fields that are present. Pending additions can be skipped.
+    # fields that are present in both the observed and requested schemas.
     def predecessors(index):
         seen = set()
         for key in index:
-            if key in actual_fields:
+            if key in actual_fields and key in target_fields:
                 if key not in old_fields:
                     yield key, seen.copy()
                 seen.add(key)
