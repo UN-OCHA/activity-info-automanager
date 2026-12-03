@@ -128,8 +128,10 @@ Literal values are stored as text; numeric and boolean literals are also accepte
 and converted to text (`0` becomes `"0"`, `False` becomes `"False"`). Lookup uses
 the same form ID, local form name, or `Database/Form` selection as AddField.
 `filter` and `returnFormula` are ActivityInfo formulas evaluated by the POST query
-endpoint, after variable substitution. `returnFormula` is used because `return`
-is reserved in the command syntax. Formula text is sent directly to ActivityInfo.
+endpoint, after variable substitution. The filter formula is optional. Leave it
+blank or omit `filter` to query without a filter. `returnFormula` is used because
+`return` is reserved in the command syntax. Formula text is sent directly to
+ActivityInfo.
 
 The data lookup **Mode** offers three choices:
 

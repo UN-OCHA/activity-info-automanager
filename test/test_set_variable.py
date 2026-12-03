@@ -150,10 +150,15 @@ ModifyField(fieldPattern="cost_.*", fieldType="quantity", label="${vars.prefix} 
             creator.set_suggestions('form_names', ['Database/Settings'])
             self.assertIn('Database/Settings', creator.controls['referenced_form'].options)
             creator.controls['referenced_form'].set_value('Database/Settings')
-            creator.controls['filter'].set_value('ACTIVE')
             creator.controls['return_formula'].set_value('TARGET')
             creator._parameter_changed(None)
             creator._add_command()
+            self.assertIsNone(added[-1].filter)
+            self.assertNotIn('filter=', added[-1].to_syntax())
+            self.assertTrue(creator.controls['filter'].enabled)
+            creator.controls['filter'].set_value('ACTIVE')
+            creator._add_command()
+            self.assertEqual(added[-1].filter, 'ACTIVE')
             self.assertEqual(added[-1].method, 'data lookup')
             self.assertIsNone(added[-1].value)
             self.assertEqual(parse_command_text(added[-1].to_syntax()), [added[-1]])
@@ -181,6 +186,25 @@ ModifyField(fieldPattern="cost_.*", fieldType="quantity", label="${vars.prefix} 
 
 
 class LookupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_omitted_and_blank_filters_are_left_out_of_the_query(self):
+        service = AsyncMock()
+        service.get_database_names.return_value = {'db': 'Other'}
+        service.get_form_names.return_value = {'f': 'Settings'}
+        service.query_rows.return_value = [{'value': 42}]
+        for argument in ('', ', filter=""', ', filter="  "'):
+            with self.subTest(argument=argument):
+                command, = parse_command_text(
+                    'SetVariable(name="x", method="data lookup", referencedForm="Other/Settings", '
+                    f'returnFormula="TARGET"{argument})')
+                self.assertNotIn('filter=', command.to_syntax())
+                self.assertEqual(parse_command_text(command.to_syntax()), [command])
+                await query_variable(service, command, source())
+                service.query_rows.assert_awaited_once_with({
+                    'rowSources': [{'rootFormId': 'f'}],
+                    'columns': [{'id': 'value', 'formula': 'TARGET'}],
+                })
+                service.query_rows.reset_mock()
+
     async def test_multiple_matches_use_optional_separator_and_validate_every_value(self):
         prefix = ('SetVariable(name="x", method="data lookup", '
                   'referencedForm="Settings", filter="ACTIVE", returnFormula="TARGET"')

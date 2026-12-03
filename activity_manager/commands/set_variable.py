@@ -74,17 +74,24 @@ class SetVariableCommand:
         else:
             if self.value is not None:
                 raise ValueError('Data lookup method does not accept value.')
-            for label, value in [('referencedForm', self.referenced_form), ('filter', self.filter), ('returnFormula', self.return_formula)]:
+            for label, value in [('referencedForm', self.referenced_form), ('returnFormula', self.return_formula)]:
                 if not isinstance(value, str) or not value.strip():
                     raise ValueError(f'Data lookup method requires nonblank {label}.')
+            if self.filter is not None:
+                if not isinstance(self.filter, str):
+                    raise ValueError('Filter formula must be text.')
+                if not self.filter.strip():
+                    object.__setattr__(self, 'filter', None)
 
     def to_syntax(self):
         values = {'name': self.name, 'method': self.method}
         if self.method == 'literal':
             values['value'] = self.value
         else:
-            values.update(referencedForm=self.referenced_form, filter=self.filter,
-                          returnFormula=self.return_formula, mode=self.mode)
+            values['referencedForm'] = self.referenced_form
+            if self.filter is not None:
+                values['filter'] = self.filter
+            values.update(returnFormula=self.return_formula, mode=self.mode)
         if self.separator is not None:
             values['separator'] = self.separator
         return 'SetVariable(' + ', '.join(f'{key}={json.dumps(value, ensure_ascii=False)}' for key, value in values.items()) + ')'
@@ -128,11 +135,13 @@ async def query_variable(service, command, schema, related_schemas=None):
         'range': [{'formId': command.referenced_form}]}}]}
     resolved = await resolve_form_names(service, probe, related_schemas, load_related=False)
     form_id = resolved['elements'][0]['typeParameters']['range'][0]['formId']
-    return await service.query_rows({
+    query = {
         'rowSources': [{'rootFormId': form_id}],
         'columns': [{'id': 'value', 'formula': command.return_formula}],
-        'filter': command.filter,
-    })
+    }
+    if command.filter is not None:
+        query['filter'] = command.filter
+    return await service.query_rows(query)
 
 
 def create_set_variable(values):
@@ -146,7 +155,7 @@ def parse_set_variable(text, call):
         'name': str, 'method': str, 'value': (str, int, float, bool),
         'referencedForm': str, 'filter': str, 'returnFormula': str,
         'mode': str, 'separator': str, 'multiple': bool,
-    }, required={'name', 'method'}, allow_empty={'separator'})
+    }, required={'name', 'method'}, allow_empty={'filter', 'separator'})
     if 'referencedForm' in values:
         values['referenced_form'] = values.pop('referencedForm')
     if 'returnFormula' in values:
@@ -170,7 +179,7 @@ SET_VARIABLE = CommandCreatorDefinition(
         P('value', 'Value', 'text', visible_when=LITERAL, required_when=LITERAL),
         replace(next(p for p in FIELD_PARAMETERS if p.key == 'referenced_form'),
                 visible_when=LOOKUP, required_when=LOOKUP),
-        P('filter', 'Filter formula', 'text', visible_when=LOOKUP, required_when=LOOKUP),
+        P('filter', 'Filter formula', 'text', visible_when=LOOKUP, initially_active=True, blank_action='unset'),
         P('return_formula', 'Return formula', 'text', visible_when=LOOKUP, required_when=LOOKUP),
         P('mode', 'Mode', 'single_select', options=LOOKUP_MODES, default='first',
           option_labels={mode: mode.title() for mode in LOOKUP_MODES}, visible_when=LOOKUP, required_when=LOOKUP),
