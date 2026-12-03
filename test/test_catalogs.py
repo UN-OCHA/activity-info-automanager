@@ -24,7 +24,7 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(tuple(COMMANDS_BY_NAME.values()), COMMANDS)
         self.assertEqual([creator.key for creator in COMMAND_CREATORS],
                          ['move_field', 'delete_field', 'add_field', 'modify_field', 'add_modify_field',
-                          'set_variable', 'with_database', 'with_form', 'modify_form', 'move_form', 'add_form', 'add_modify_form',
+                          'set_variable', 'with_variable', 'with_database', 'with_form', 'modify_form', 'move_form', 'add_form', 'add_modify_form',
                           'delete_form'])
         for definition in COMMANDS:
             self.assertIs(COMMANDS_BY_NAME[definition.name.casefold()], definition)
@@ -61,6 +61,7 @@ class CatalogTests(unittest.TestCase):
             'AddModifyField': 'fieldCode="x", label="X", fieldType="quantity", required=True, readOnly=False',
             'SetVariable': 'name="x", method="data lookup", mode="unique", referencedForm="X", '
                            'filter="true", returnFormula="CODE", separator=""',
+            'WithVariable': 'method="data lookup", referencedForm="X", filter="true", returnFormula="CODE"',
             'WithDatabase': 'databasePattern="X.*"',
             'WithForm': 'form="Database/X"',
             'ModifyForm': 'currentForm=True, name="New"',

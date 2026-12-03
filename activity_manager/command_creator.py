@@ -381,7 +381,7 @@ class CommandCreatorRenderer:
     """
 
     def __init__(self, definitions: tuple[CommandCreatorDefinition, ...], *, on_add=None, on_parameter_change=None):
-        order = ('set_variable', 'with_database', 'with_form', 'add_form', 'add_modify_form', 'modify_form', 'move_form',
+        order = ('set_variable', 'with_variable', 'with_database', 'with_form', 'add_form', 'add_modify_form', 'modify_form', 'move_form',
                  'delete_form', 'add_field', 'modify_field', 'add_modify_field', 'move_field', 'delete_field')
         by_key = {definition.key: definition for definition in definitions}
         self.definitions = {key: by_key.pop(key) for key in order if key in by_key}

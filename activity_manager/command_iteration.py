@@ -36,7 +36,7 @@ def validate_pattern(pattern, *, kind='field'):
     if kind == 'field':
         substitute_selector(pattern)
     else:
-        namespaces = {'vars', 'database', 'form'} if kind == 'form' else {'vars'}
+        namespaces = {'vars', 'database', 'form', 'item'} if kind == 'form' else {'vars', 'item'}
         substitute_text(pattern, namespaces=namespaces)
     if '${' not in pattern:
         compile_pattern(pattern, kind=kind)

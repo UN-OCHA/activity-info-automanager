@@ -12,6 +12,7 @@ NAMESPACE_MEMBERS = {
     'field': ITERATION_MEMBER,
     'form': ITERATION_MEMBER,
     'database': ITERATION_MEMBER,
+    'item': re.compile(r'(?:value|id|index)\Z'),
 }
 FIELD_BUILTINS = frozenset({'code', 'index'})
 
@@ -48,7 +49,7 @@ def substitute_text(text, variables=None, *, namespaces=None):
 
 def substitute_selector(text, variables=None):
     """Field selectors resolve before matching, without field iteration context."""
-    return substitute_text(text, variables, namespaces={'vars', 'form', 'database'})
+    return substitute_text(text, variables, namespaces={'vars', 'form', 'database', 'item'})
 
 
 def substitute_value(value, variables=None):

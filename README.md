@@ -108,6 +108,32 @@ and hides the form selector until it is unchecked. Existing command text must ad
 See [execution architecture and capability limits](docs/execution-architecture.md)
 for the current module boundaries and supported recovery limits.
 
+### WithVariable
+
+`WithVariable` runs a data lookup and opens one branch per returned record, in
+query response order. Later commands run across those branches in command-list
+order. The current match exposes `${item.value}`, `${item.id}` (the source
+record ID), and `${item.index}` (one-based). Use `SetVariable` to store
+additional branch-local values. Duplicate values from distinct rows each get a
+branch. A lookup with no matches skips applications for that parent.
+
+```python
+WithForm(formPattern="Data .*")
+WithVariable(method="data lookup", referencedForm="0.3.3",
+             filter='DFORM.SYSNAME == "${form.name}"', returnFormula="REFCODE")
+AddModifyField(fieldCode="${item.value}_A", fieldType="FREE_TEXT", label="A")
+WithVariable()
+```
+
+Exactly one item scope can be active per path. It can be opened before or after
+a database or form selection. A new `WithVariable(...)` replaces any active
+item scope and runs its lookup in the surviving parent context.
+`WithVariable()` clears the item scope and its descendant selections, then
+resumes in the parent context. Replacing an ancestor selection also closes the
+item scope. Closing a scope discards its bindings and preserves staged schema
+changes. In the Command Creator, choose **With Variable**, then **Data lookup**
+or **Clear scope**.
+
 ### SetVariable
 
 `SetVariable` stores text for later `${vars.name}` substitutions. Names are
@@ -132,6 +158,11 @@ endpoint, after variable substitution. The filter formula is optional. Leave it
 blank or omit `filter` to query without a filter. `returnFormula` is used because
 `return` is reserved in the command syntax. Formula text is sent directly to
 ActivityInfo.
+
+Both `SetVariable` and `WithVariable` data lookups accept an optional
+`sortFormula` evaluated by ActivityInfo and a `sortDirection` of `ASC` or
+`DESC`. Supplying only `sortFormula` sorts ascending. For example,
+`sortFormula="REFCODE"` orders the matches before they are assigned or iterated.
 
 The data lookup **Mode** offers three choices:
 

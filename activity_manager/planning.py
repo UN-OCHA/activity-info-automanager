@@ -303,6 +303,18 @@ class PlanBuilder:
             self._scope_id, self._scope_keys = None, ()
         self._active_form = key
 
+    @property
+    def form_selection(self):
+        return self._active_form, self._scope_id, self._scope_keys
+
+    def restore_form_selection(self, selection):
+        key, scope_id, keys = selection
+        if selection == self.form_selection:
+            return
+        if scope_id is not None:
+            self.begin_scope(scope_id, keys)
+        self.select_form(key, scope_id=scope_id)
+
     def _prepare_endpoint(self, endpoint):
         if self._endpoint is not None and self._endpoint != endpoint:
             self._seal('endpoint_boundary')

@@ -11,7 +11,7 @@ from .models import CommandDefinition
 from ..command_execution import ExecutionResult
 from ..command_creator import CommandCreatorDefinition
 from ..command_parser import command_error, parse_literal_parameters
-from ..schema_identity import field_code_error, allocate_pending_field_id, pending_row_id, schema_identities
+from ..schema_identity import field_code_error, field_code_template_error, allocate_pending_field_id, pending_row_id, schema_identities
 from ..field_parameters import (
     FIELD_ARGUMENTS, FIELD_VARIANTS, FIELD_TYPES_BY_CASE, FILE_TYPES, TRANSLATION_TYPES,
     UPLOAD_TYPES, field_type_error, set_attachment_file_types,
@@ -475,7 +475,7 @@ def parse_add_field_arguments(text, call, *, command_name='AddField', require_la
     )
     for argument, error in (
         ('fieldCode', None if values.get('fieldType', '').casefold() in ('section', 'note')
-         and 'fieldCode' not in values else field_code_error(values.get('fieldCode'))),
+         and 'fieldCode' not in values else field_code_template_error(values.get('fieldCode'))),
         ('fieldType', field_type_error(values.get('fieldType', 'FREE_TEXT'))),
         ('label', 'Field label is required.' if require_label and not values['label'].strip() else None),
     ):

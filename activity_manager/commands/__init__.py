@@ -9,6 +9,7 @@ from .move_field import MOVE_FIELD, MoveFieldCommand
 from .set_variable import SET_VARIABLE, SetVariableCommand
 from .with_database import WITH_DATABASE, WithDatabaseCommand
 from .with_form import WITH_FORM, WithFormCommand
+from .with_variable import WITH_VARIABLE, WithVariableCommand
 
 from .add_form import ADD_FORM, AddFormCommand
 from .add_modify_form import ADD_MODIFY_FORM, AddModifyFormCommand
@@ -30,6 +31,8 @@ __all__ = [
     'WithFormCommand',
     'SET_VARIABLE',
     'SetVariableCommand',
+    'WITH_VARIABLE',
+    'WithVariableCommand',
     'CommandDefinition',
     'COMMANDS',
     'COMMANDS_BY_NAME',

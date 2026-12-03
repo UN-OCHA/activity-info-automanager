@@ -14,6 +14,7 @@ from .command_execution import (
     apply_command, apply_command_locally, with_prepared_command,
 )
 from .command_iteration import IterativeCommand, PreparedCommand
+from .commands.with_variable import WithVariableCommand
 from .immutable import freeze, command_parameters_snapshot
 from .multi_form import FormWorkspace, FormSelectionError
 from .resource_state import ResourceKey, ResourceState, DatabaseResourcesPayload, BaselineEvidence, Existence, LoadStatus, Lifecycle, FormPayload
@@ -46,6 +47,47 @@ class ApplicationDraft:
     effects: tuple
     variables: dict
     plan_builder: PlanBuilder
+
+
+@dataclass
+class SelectionContext:
+    database_id: str | None
+    form_key: ResourceKey | None
+    variables: dict
+    assigned: set
+    forms: list | None
+    databases: tuple
+    plan_selection: tuple
+
+    def database_ids(self):
+        if self.databases:
+            return (branch['id'] for branch in self.databases)
+        return (self.database_id,) if self.database_id else ()
+
+    def form_keys(self):
+        if self.forms is not None:
+            return (target['form_key'] for target in self.forms)
+        if self.databases:
+            return (branch['form_key'] for branch in self.databases)
+        return (self.form_key,) if self.form_key else ()
+
+    def database_bindings(self):
+        if self.databases:
+            return (branch['variables'] for branch in self.databases)
+        return (self.variables,)
+
+
+@dataclass
+class ItemBranch:
+    context: SelectionContext
+    path: tuple
+    console_path: tuple
+
+
+@dataclass
+class ItemScope:
+    parent: SelectionContext
+    branches: list[ItemBranch]
 
 
 class Applier:
@@ -81,6 +123,10 @@ class Applier:
         self.scope = None
         self.database_scope = ()
         self.assigned = set()
+        self.item_scope = None
+        self._selected_database = False
+        self._selected_form = False
+        self._item_branch_index = None
         self.resolve_schema = resolve_schema
         self.lookup_variable = lookup_variable
         self.form_service = form_service
@@ -152,7 +198,7 @@ class Applier:
         self._cancelled = True
 
     def _publish_evaluation(self):
-        if self.is_current() and self._on_progress:
+        if self._item_branch_index is None and self.is_current() and self._on_progress:
             self._on_progress(self)
 
     def _new_draft(self, variables, form_key=None):
@@ -343,7 +389,7 @@ class Applier:
         await self._load_initial_context()
         if not self.is_current():
             return
-        if self.resolve_schema is None and self.form_service is None:
+        if self.resolve_schema is None and self.form_service is None and self.lookup_variable is None:
             return self.evaluate_local()
         await self._resolve_commands(self._evaluation_version, deepcopy(self.source_schema), self.commands)
 
@@ -408,7 +454,7 @@ class Applier:
             if not self.workspace.state.active_database_id:
                 return ExecutionResult.warning(current, 'An active database is required. Command skipped.', 'missing_database', skipped=True)
             return None
-        if isinstance(command, WithFormCommand) or (
+        if isinstance(command, (WithFormCommand, WithVariableCommand)) or (
                 isinstance(command, (ModifyFormCommand, MoveFormCommand, DeleteFormCommand)) and not command.current_form):
             return None
         if isinstance(command, SetVariableCommand):
@@ -706,23 +752,21 @@ class Applier:
 
     @property
     def active_database_ids(self):
-        if self.database_scope:
-            return tuple(branch['id'] for branch in self.database_scope)
-        identity = self.workspace.state.active_database_id
-        return (identity,) if identity else ()
+        return tuple(dict.fromkeys(identity for context in self._active_selections()
+                                   for identity in context.database_ids()))
 
     @property
     def active_form_schemas(self):
         state = self.workspace.state
-        if self.scope is not None:
-            keys = (target['form_key'] for target in self.scope)
-        elif self.database_scope:
-            keys = (branch['form_key'] for branch in self.database_scope)
-        else:
-            keys = (state.active_form_key,)
+        keys = (key for context in self._active_selections() for key in context.form_keys())
         return tuple(resource.payload.to_dict() for key in dict.fromkeys(keys)
                      if (resource := state.resources.get(key)) is not None
                      and resource.lifecycle != Lifecycle.DELETED)
+
+    def _active_selections(self):
+        if self.item_scope is not None:
+            return (branch.context for branch in self.item_scope.branches)
+        return (self._selection_context(),)
 
     def _select_database(self, identity):
         state = self.workspace.state
@@ -764,12 +808,12 @@ class Applier:
         try:
             names = await self._database_directory()
             if command.database_pattern is None:
-                value = substitute_text(command.database, self.variables, namespaces={'vars'})
+                value = substitute_text(command.database, self.variables, namespaces={'vars', 'item'})
                 identity = require_named_id(value, names, kind='Database')
                 matches = [(identity, names[identity], {})]
             else:
                 pattern = compile_pattern(substitute_text(command.database_pattern, self.variables,
-                                                          namespaces={'vars'}), kind='database')
+                                                          namespaces={'vars', 'item'}), kind='database')
                 matches = []
                 for identity, name in sorted(names.items(), key=lambda item: (item[1].casefold(), item[0])):
                     if (match := pattern.fullmatch(name)) is not None:
@@ -897,7 +941,7 @@ class Applier:
                 self.workspace.state.activate(key)
             current = self.workspace.active_schema
             if selecting:
-                scope_context = None if deleting else (self.authored_commands[index].authored_id, None)
+                scope_context = None if deleting else (self._form_scope_id(index), None)
                 result = await self._apply_actual(self.commands[index], None, branch['variables'],
                                                   scope_context=scope_context)
                 execution = CommandExecution.from_result(result) if result is not None else None
@@ -948,6 +992,183 @@ class Applier:
         self._clear_form_context()
         self.plan_builder.exit_deleted_scope()
         return self._without_active_form(execution)
+
+    def _form_scope_id(self, index):
+        identity = self.authored_commands[index].authored_id
+        if self._item_branch_index is not None:
+            return f'{identity}:item:{self._item_branch_index}'
+        return identity
+
+    def _selection_context(self):
+        state = self.workspace.state
+        return SelectionContext(state.active_database_id, state.active_form_key, self.variables,
+                                self.assigned, self.scope, self.database_scope,
+                                self.plan_builder.form_selection)
+
+    def _restore_selection(self, context):
+        self._select_database(context.database_id)
+        key = context.form_key
+        state = self.workspace.state.resources.get(key)
+        if state is not None and state.lifecycle != Lifecycle.DELETED:
+            self.workspace.state.activate(key)
+        self.variables = context.variables
+        self.assigned = context.assigned
+        self.scope = context.forms
+        self.database_scope = context.databases
+        self.plan_builder.restore_form_selection(context.plan_selection)
+        self._sync_context()
+
+    def _clear_item_scope(self):
+        if self.item_scope is not None:
+            self._restore_selection(self.item_scope.parent)
+            self.item_scope = None
+
+    def _item_parents(self, parent):
+        if parent.forms is not None:
+            for target in parent.forms:
+                key = target['form_key']
+                resource = self.workspace.state.resources.get(key)
+                if resource is not None and resource.lifecycle != Lifecycle.DELETED:
+                    yield (resource.payload.schema.get('databaseId'), key, target['variables'],
+                           target['path'], target['console_path'])
+        elif parent.databases:
+            for branch in parent.databases:
+                key = branch['form_key']
+                if self._selected_form and key is None:
+                    continue
+                yield branch['id'], key, branch['variables'], (branch['name'],), branch['console_path']
+        elif not self._selected_form or self.workspace.active_schema is not None:
+            path = self._console_form_path(self.workspace.active_schema)
+            yield parent.database_id, parent.form_key, parent.variables, (), path
+
+    def _item_summary(self, children):
+        current = self.workspace.active_schema
+        if not children:
+            result = ExecutionResult.warning(current, 'No applications in the variable scope.', 'no_matches')
+            return replace(self._snapshot_execution(CommandExecution.from_result(result)), form_iterations=True)
+        return self._form_summary(children, current)
+
+    async def _switch_variable(self, command):
+        from .command_templates import command_parameters
+        from .commands.set_variable import query_variable
+        from .schema_resolution import CachedResolutionService
+
+        self._clear_item_scope()
+        current = self.workspace.active_schema
+        if command.method is None:
+            return self._snapshot_execution(CommandExecution.from_result(command.execute(current)))
+        lookup = self.lookup_variable
+        if lookup is None and self.form_service is not None:
+            service = CachedResolutionService(self.form_service, self.resolution_cache)
+
+            async def lookup(concrete, schema):
+                return await query_variable(service, concrete, schema, self.related_schemas)
+
+        if lookup is None:
+            return self._snapshot_execution(CommandExecution.from_result(command.execute(current)))
+        parent = self._selection_context()
+        branches, children = [], []
+        preview = None
+        for database, key, variables, path, console_path in self._item_parents(parent):
+            resource = self.workspace.state.resources.get(key)
+            schema = resource.payload.to_dict() if resource is not None else None
+            try:
+                prepared = command_parameters(command, variables)
+                rows = await lookup(prepared, schema if schema is not None else {'databaseId': database})
+                matches = command.bindings(rows)
+            except Exception as exc:
+                result = ExecutionResult.error(schema, str(exc), 'variable_scope_lookup_failed')
+                children.append(replace(self._snapshot_execution(CommandExecution.from_result(result)),
+                                        application_context=path, console_path=console_path))
+                return self._item_summary(children)
+            if not self.is_current():
+                return None
+            if not matches:
+                result = ExecutionResult.warning(schema, 'WithVariable lookup returned no matches.', 'no_matches')
+                children.append(replace(self._snapshot_execution(CommandExecution.from_result(result)),
+                                        application_context=path, console_path=console_path, form_iterations=True))
+                continue
+            # Lookup rows share the same schema state. Building a full preview for
+            # each row can block the UI and multiply memory use on large lookups.
+            if preview is None:
+                preview = self._snapshot_execution(CommandExecution.from_result(ExecutionResult(current)))
+            display = preview.display_state
+            active = key or (ResourceKey.database(database) if database else None)
+            if active != display.preferred_key and active in display.affected_keys:
+                display = replace(display, preferred_key=active, snapshot_id=uuid4().hex)
+            execution = CommandExecution.from_result(with_prepared_command(ExecutionResult(schema), prepared))
+            execution = replace(execution, form_snapshots=preview.form_snapshots,
+                                form_issues=preview.form_issues, display_state=display,
+                                snapshot_issues=self.workspace.issues.get((schema or {}).get('id'), ()))
+            for bindings in matches:
+                value = bindings['item.value']
+                identity = bindings['item.id']
+                position = bindings['item.index']
+                if position % 64 == 0:
+                    await asyncio.sleep(0)
+                    if not self.is_current():
+                        return None
+                selection = SelectionContext(database, key, {**variables, **bindings}, set(), None, (),
+                                             parent.plan_selection)
+                branch = ItemBranch(selection, path + (value,), console_path + (f'Item {position} ({value})',))
+                branches.append(branch)
+                children.append(replace(execution, message=f'Item {identity}: {value}',
+                                        application_context=branch.path, console_path=branch.console_path))
+        self.item_scope = ItemScope(parent, branches)
+        return self._item_summary(children)
+
+    def _replaces_item_parent(self, command, replacing):
+        from .command_templates import substitute_text
+        from .commands.with_database import WithDatabaseCommand
+
+        if isinstance(command, WithDatabaseCommand):
+            return self._selected_database or self._selected_form
+        if not replacing:
+            return False
+        if self._selected_form:
+            return True
+        parameter = self._form_selector(command)
+        if self._selected_database and parameter:
+            selector = getattr(command, parameter)
+            if '/' in selector:
+                return True
+            contexts = (self.item_scope.parent, *(branch.context for branch in self.item_scope.branches))
+            for context in contexts:
+                for variables in context.database_bindings():
+                    try:
+                        if '/' in substitute_text(selector, variables):
+                            return True
+                    except ValueError:
+                        continue  # The normal selector path reports invalid bindings.
+        return False
+
+    async def _run_item_scope(self, index, version, *, replacing, deleting):
+        scope = self.item_scope
+        children = [CommandExecution('not_executed', None, 'Did not execute: an earlier item failed.',
+                                     application_context=branch.path, console_path=branch.console_path)
+                    for branch in scope.branches]
+        try:
+            for position, branch in enumerate(scope.branches):
+                await asyncio.sleep(0)
+                if not self.is_current():
+                    return None
+                self._item_branch_index = position
+                self._restore_selection(branch.context)
+                execution = await self._run_in_selection(index, version, self.workspace.active_schema,
+                                                         replacing=replacing, deleting=deleting)
+                if execution is None or not self.is_current():
+                    return None
+                branch.context = self._selection_context()
+                children[position] = replace(execution,
+                    application_context=branch.path + execution.application_context,
+                    console_path=branch.console_path + execution.console_path)
+                if execution.status == 'error':
+                    break
+            summary = self._item_summary(children)
+        finally:
+            self._item_branch_index = None
+            self._restore_selection(scope.parent)
+        return summary
 
     async def _run_form_selection(self, index, version, current, *, replacing, deleting):
         from .command_templates import substitute_text
@@ -1000,6 +1221,24 @@ class Applier:
         self._sync_context()
         return execution
 
+    async def _run_in_selection(self, index, version, current, *, replacing, deleting):
+        from .commands.with_database import WithDatabaseCommand
+
+        command = self.commands[index]
+        if isinstance(command, WithDatabaseCommand):
+            return await self._switch_database(command)
+        if replacing or (deleting and not command.current_form):
+            return await self._run_form_selection(index, version, current, replacing=replacing, deleting=deleting)
+        if self.database_scope and self.scope is None:
+            return await self._run_database_scope(index, version, deleting=deleting)
+        if self.scope is not None:
+            execution = await self._run_form_scope(index, self.scope, current, version)
+        else:
+            execution = await self._run_connected_command(index, current, self.variables, version)
+        if deleting and execution is not None:
+            return self._finish_form_deletion(execution)
+        return execution
+
     async def _resolve_commands(self, version, current, commands):
         from .commands.delete_form import DeleteFormCommand
         from .commands.with_database import WithDatabaseCommand
@@ -1012,21 +1251,21 @@ class Applier:
             self._publish_evaluation()
             replacing = self._replaces_form_context(command)
             deleting = isinstance(command, DeleteFormCommand)
-            if isinstance(command, WithDatabaseCommand):
-                execution = await self._switch_database(command)
-            elif replacing or (deleting and not command.current_form):
-                execution = await self._run_form_selection(index, version, current,
-                                                           replacing=replacing, deleting=deleting)
-            elif self.scope is not None:
-                execution = await self._run_form_scope(index, self.scope, current, version)
-                if deleting and execution is not None:
-                    execution = self._finish_form_deletion(execution)
-            elif self.database_scope:
-                execution = await self._run_database_scope(index, version, deleting=deleting)
+            if isinstance(command, WithVariableCommand):
+                execution = await self._switch_variable(command)
             else:
-                execution = await self._run_connected_command(index, current, self.variables, version)
-                if deleting and execution is not None:
-                    execution = self._finish_form_deletion(execution)
+                if self.item_scope is not None and self._replaces_item_parent(
+                        command, replacing or (deleting and not command.current_form)):
+                    self._clear_item_scope()
+                    current = self.workspace.active_schema
+                if self.item_scope is not None:
+                    execution = await self._run_item_scope(index, version, replacing=replacing, deleting=deleting)
+                else:
+                    execution = await self._run_in_selection(index, version, current, replacing=replacing, deleting=deleting)
+                    if isinstance(command, WithDatabaseCommand):
+                        self._selected_database, self._selected_form = True, False
+                    elif replacing or deleting:
+                        self._selected_form = not deleting
             if execution is None or not self.is_current():
                 return
             current = execution.schema
@@ -1074,7 +1313,7 @@ class Applier:
             service = CachedResolutionService(self.form_service, self.resolution_cache)
             async def read_directory(branch):
                 pattern = compile_pattern(substitute_text(command.form_pattern, branch['variables'],
-                                                          namespaces={'vars', 'database'}), kind='form')
+                                                          namespaces={'vars', 'database', 'item'}), kind='form')
                 names = await self.workspace.form_directory(service, branch['id'])
                 return pattern, names
 
@@ -1106,7 +1345,7 @@ class Applier:
         if branches:
             for branch in branches:
                 branch['form_key'] = None
-        scope_id = self.authored_commands[self._index].authored_id
+        scope_id = self._form_scope_id(self._index)
         scope_keys = tuple(ResourceKey.form(target['identity']) for target in scope)
         children = self._pending_forms(scope)
         tree_reads = {}

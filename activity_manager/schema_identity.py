@@ -16,6 +16,17 @@ def field_code_error(value):
     return None
 
 
+def field_code_template_error(value):
+    if isinstance(value, str) and '${' in value:
+        from .command_templates import substitute_selector
+        try:
+            substitute_selector(value)
+        except ValueError as exc:
+            return str(exc)
+        value = re.sub(r'\$\{[^}]+\}', 'A', value)
+    return field_code_error(value)
+
+
 def pending_field_id(code: str) -> str:
     return f'{PENDING_FIELD_PREFIX}{code}'
 
