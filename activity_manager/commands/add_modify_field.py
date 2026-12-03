@@ -24,7 +24,8 @@ from ..schema_identity import field_code_error
 
 
 NAME = 'AddModifyField'
-EDIT_KEYS = tuple(key for key in EDIT_ARGUMENTS if key in ARGUMENTS)
+# Manual entry is a match requirement for this command's existing-field path.
+EDIT_KEYS = tuple(key for key in EDIT_ARGUMENTS if key in ARGUMENTS and key != 'manual_entry_allowed')
 FUNCTION_KEYS = FUNCTION_PARAMETERS.keys() & set(EDIT_KEYS)
 REFERENCE_TYPES = ('reference', 'multiselectreference', 'subform', 'reversereference')
 
@@ -239,13 +240,15 @@ class AddModifyFieldCommand(AddFieldCommand):
             if mismatch is not None:
                 return mismatch
             edited = self._modify(schema, index, kind, variant, context)
-            if not edited.application_failed and edited.schema != schema:
+            if not edited.application_failed and (edited.schema != schema or self.default_value is not None):
                 try:
                     resolved = await resolver(edited.schema)
                 except ValueError as exc:
                     resolved = ExecutionResult.error(schema, str(exc), 'invalid_modify_field')
                 # The final resolution supplies warnings with the final field order.
                 edited = resolved
+                if edited.skipped:
+                    return edited
             result = self._move_after_edit(schema, edited, context)
             if result.schema == schema:
                 return result
@@ -276,6 +279,8 @@ def create_add_modify_field(values):
 
 def configure(parameter):
     key = parameter.key
+    if key == 'upload_type':
+        return replace(parameter, required=False, default=None)
     if key in FUNCTION_KEYS:
         return replace(parameter, parse_text=partial(
             parse_function_input, parameter=ARGUMENTS[key], command_name=NAME))

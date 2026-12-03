@@ -1,8 +1,10 @@
 """Schema equivalence shared by handlers and rendering tests; no endpoint writes."""
+from copy import deepcopy
 from dataclasses import dataclass
 import json
 from activity_info_api_client.models.form_schema import FormSchema
-from .schema_names import readable_schema, schema_with_ids
+from formula_parser import FormulaSyntaxError, parse
+from .schema_names import FORMULA_KEYS, reference_default_target, schema_with_ids
 
 
 @dataclass(frozen=True)
@@ -11,19 +13,118 @@ class SchemaComparison:
     summary: str
 
 
+BLANK_FIELD_PROPERTIES = (
+    'relevanceCondition', 'requiredCondition', 'validationCondition',
+    'description', 'validationMessage', 'defaultValueFormula',
+)
+BLANK_TYPE_PROPERTIES = ('inputMask',)
+
+
+def normalize_blank_text(value):
+    """Treat blank or whitespace-only text as unset."""
+    return None if isinstance(value, str) and not value.strip() else value
+
+
+def normalize_default(value):
+    value = normalize_blank_text(value)
+    return None if isinstance(value, (list, dict)) and not value else value
+
+
+def normalize_lookup_configs(value):
+    """Treat an empty list of custom lookups as unset."""
+    return None if value == [] else value
+
+
+def normalize_translation_config(config):
+    """Return the enabled config or None for a disabled translation."""
+    if config is None or config == {}:
+        return None
+    if isinstance(config, dict):
+        target = config.get('fieldId')
+        languages = config.get('languages')
+        if (isinstance(target, str) and target.strip() and isinstance(languages, list)
+                and languages and all(isinstance(language, str) and language.strip() for language in languages)):
+            return config
+    raise ValueError('translationConfig requires a target field and at least one language.')
+
+
+def omit_disabled_schema_settings(schema):
+    """Adapt disabled lookups and translations before generated-client decoding."""
+    for field in schema.get('elements', []):
+        params = field.get('typeParameters') if isinstance(field, dict) else None
+        if isinstance(params, dict):
+            if params.get('lookupConfigs') is None:
+                params.pop('lookupConfigs', None)
+            if normalize_translation_config(params.get('translationConfig')) is None:
+                params.pop('translationConfig', None)
+
+
+def formulas_match(left, right):
+    """Compare expression trees while retaining literal values and operator grouping."""
+    if left == right:
+        return True
+    if not isinstance(left, str) or not isinstance(right, str):
+        return False
+    try:
+        return parse(left) == parse(right)
+    except (FormulaSyntaxError, RecursionError):
+        return False
+
+
+FIELD_FLAG_DEFAULTS = dict.fromkeys(('key', 'required', 'readOnly', 'unique'), False) | {
+    'dataEntryVisible': True, 'tableVisible': True,
+}
+TYPE_FLAG_DEFAULTS = {'barcode': False, 'manualEntryAllowed': True}
+
+
+def normalize_field_flag(value, name, *, type_parameter=False):
+    """Treat an explicit boolean default as unset for known field flags."""
+    defaults = TYPE_FLAG_DEFAULTS if type_parameter else FIELD_FLAG_DEFAULTS
+    return None if isinstance(value, bool) and value is defaults.get(name) else value
+
+
 def compare_schemas(expected: FormSchema, actual: FormSchema, related_schemas=None,
                     reference_defaults=None) -> SchemaComparison:
     """Describe differences by JSON path, ignoring the root schemaVersion.
 
     Arrays are compared by position because field and option order is significant.
-    Missing properties match null/false, including nested object defaults.
+    Missing properties match null and allowlisted boolean field defaults.
     Formulas and defaults use canonical identities. Reference label mappings
     must be resolved by the async caller; unknown labels remain distinct.
     An empty summary means the schemas match.
     """
     def normalized(model):
         canonical = schema_with_ids(model.to_dict(), related_schemas, reference_defaults)
-        return readable_schema(canonical, related_schemas, formulas_only=True)
+        for field in canonical.get('elements', []):
+            if 'defaultValue' in field:
+                value = normalize_default(field['defaultValue'])
+                if field.get('type') in ('reference', 'multiselectreference'):
+                    def normalize_reference(item):
+                        identity = reference_default_target(field, item)
+                        return ':'.join(identity) if identity else item
+
+                    value = [normalize_reference(item) for item in value] if isinstance(value, list) else normalize_reference(value)
+                field['defaultValue'] = value
+            for name in BLANK_FIELD_PROPERTIES:
+                if name in field:
+                    field[name] = normalize_blank_text(field[name])
+            for name in FIELD_FLAG_DEFAULTS:
+                if name in field:
+                    field[name] = normalize_field_flag(field[name], name)
+            params = field.get('typeParameters') or {}
+            if 'lookupConfigs' in params:
+                params['lookupConfigs'] = normalize_lookup_configs(params['lookupConfigs'])
+            if 'translationConfig' in params:
+                params['translationConfig'] = normalize_translation_config(params['translationConfig'])
+            for name in BLANK_TYPE_PROPERTIES:
+                if name in params:
+                    params[name] = normalize_blank_text(params[name])
+            for name in TYPE_FLAG_DEFAULTS:
+                if name == 'manualEntryAllowed' and field.get('type') != 'geopoint':
+                    continue
+                if name in params:
+                    params[name] = normalize_field_flag(params[name], name, type_parameter=True)
+        return canonical
 
     expected_data = normalized(expected)
     actual_data = normalized(actual)
@@ -36,11 +137,9 @@ def compare_schemas(expected: FormSchema, actual: FormSchema, related_schemas=No
         return '<missing>' if value is missing else json.dumps(value, ensure_ascii=False)
 
     def visit(wanted, found, path):
-        if (wanted is None or wanted is False) and (found is None or found is False):
-            return
         if wanted is missing or found is missing:
             present = found if wanted is missing else wanted
-            if present is None or present is False:
+            if present is None:
                 return
             if isinstance(present, dict):
                 visit({} if wanted is missing else wanted,
@@ -48,8 +147,10 @@ def compare_schemas(expected: FormSchema, actual: FormSchema, related_schemas=No
                 return
         if isinstance(wanted, dict) and isinstance(found, dict):
             for key in sorted(wanted.keys() | found.keys()):
-                visit(wanted.get(key, missing), found.get(key, missing),
-                      f'{path}[{json.dumps(key, ensure_ascii=False)}]')
+                left, right = wanted.get(key, missing), found.get(key, missing)
+                if key in FORMULA_KEYS and isinstance(left, str) and formulas_match(left, right):
+                    continue
+                visit(left, right, f'{path}[{json.dumps(key, ensure_ascii=False)}]')
         elif isinstance(wanted, list) and isinstance(found, list):
             for index in range(max(len(wanted), len(found))):
                 visit(wanted[index] if index < len(wanted) else missing,
@@ -145,6 +246,8 @@ def unexpected_schema_changes(before, requested, observed):
 
 def _as_form_schema(schema: dict, description: str) -> FormSchema:
     try:
+        schema = deepcopy(schema)
+        omit_disabled_schema_settings(schema)
         return FormSchema.from_dict(schema)
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError(f'The {description} form schema is invalid.') from exc

@@ -14,7 +14,7 @@ from ..command_parser import command_error, parse_literal_parameters
 from ..schema_identity import field_code_error, allocate_pending_field_id, pending_row_id, schema_identities
 from ..field_parameters import (
     FIELD_ARGUMENTS, FIELD_VARIANTS, FIELD_TYPES_BY_CASE, FILE_TYPES, TRANSLATION_TYPES,
-    UPLOAD_TYPES, field_type_error,
+    UPLOAD_TYPES, field_type_error, set_attachment_file_types,
 )
 from .add_field_parameters import ADD_FIELD_PARAMETERS
 
@@ -24,7 +24,6 @@ ARGUMENTS = {
     'position': 'position',
     'before_after_field': 'beforeAfterField',
     **{key: value for key, value in FIELD_ARGUMENTS.items() if key != 'field_type'},
-    'manual_entry_allowed': 'manualEntryAllowed',
 }
 
 
@@ -227,6 +226,8 @@ class AddFieldCommand:
                 if not isinstance(value, list) or any(type(item) is not str or item not in choices for item in value):
                     fail(name, f'{ARGUMENTS[name]} must be a list of supported choices.')
                 object.__setattr__(self, name, list(dict.fromkeys(value)))
+        if self.upload_type == []:
+            fail('upload_type', 'Upload type requires at least one choice.')
         if self.allowed_file_types and self.upload_type is not None and 'FILE' not in self.upload_type:
             fail('allowed_file_types', 'Allowed file types require FILE upload capture.')
         if self.attachment_cardinality is not None and self.attachment_cardinality not in ('single', 'multiple'):
@@ -364,15 +365,17 @@ class AddFieldCommand:
         parameters = {}
         type_values = {'indentation_level': 'indentationLevel', 'prefix_formula': 'prefixFormula',
                        'input_mask': 'inputMask', 'barcode': 'barcode', 'calculation_formula': 'formula', 'units': 'units',
-                       'upload_type': 'captureMethods', 'allowed_file_types': 'fileTypes',
+                       'upload_type': 'captureMethods',
                        'attachment_cardinality': 'cardinality',
                        'geo_accuracy': 'requiredAccuracy'}
         for name, wire_key in type_values.items():
             value = getattr(self, name)
             if value is not None:
                 parameters[wire_key] = deepcopy(value)
-        if self.field_type == 'attachment' and self.attachment_cardinality is None:
-            parameters['cardinality'] = 'multiple'
+        if self.field_type == 'attachment':
+            parameters.setdefault('cardinality', 'multiple')
+            parameters.setdefault('captureMethods', ['FILE'])
+            set_attachment_file_types(parameters, self.allowed_file_types)
         if self.field_type == 'geopoint':
             parameters['manualEntryAllowed'] = (
                 True if self.manual_entry_allowed is None else self.manual_entry_allowed

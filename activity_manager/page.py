@@ -13,12 +13,14 @@ from .api import DEFAULT_BASE_URL, ActivityInfoService
 from .command_creator import CommandCreatorRenderer, field_codes_from_schema
 from .form_comparison_ui import FormComparisonRenderer
 from .form_folders import form_location
-from .schema_names import readable_resource, load_default_record_labels, unresolved_formula_references
+from .schema_names import (
+    readable_resource, load_default_record_labels, unresolved_formula_references,
+    unresolved_reference_defaults,
+)
 from .command_execution import Diagnostic, EXECUTABLE_STATUSES
 from .immutable import thaw
 from .name_lookup import find_named_id
 from .schema_display import underline_substitutions
-from .schema_resolution import resolve_command_schema
 from .command_list import CommandExecution, CommandListManager
 from .commands import COMMAND_CREATORS
 from .listbox import DatabaseListbox
@@ -391,13 +393,6 @@ def connection_page():
                 raise ValueError('Connect before switching forms.')
             return getattr(CachedResolutionService(service, command_list.resolution_cache), name)
 
-    async def resolve_preview(data):
-        if service is None:
-            raise ValueError('Connect before resolving command names.')
-        return await resolve_command_schema(service, data, command_list.related_schemas,
-            command_list.database_names, command_list.reference_defaults, command_list.resolution_cache,
-            source_schema=command_list.workspace.baseline_forms.get(data.get("id"), data))
-
     async def lookup_variable(command, schema):
         from .commands.set_variable import query_variable
         from .schema_resolution import CachedResolutionService
@@ -406,14 +401,19 @@ def connection_page():
         return await query_variable(CachedResolutionService(service, command_list.resolution_cache),
                                     command, schema, command_list.related_schemas)
 
+    reference_labels_pending = False
+
     def select_result_resource(identity):
         if identity in result_resources:
             tab = result_resources[identity]
             show_result(None if tab.deleted else thaw(tab.payload), 'Form deleted' if tab.deleted else 'No result', names=None if tab.deleted else thaw(tab.names), issues=tab.annotations,
                         kind=tab.key.kind, database_id=tab.key.identity)
 
-    def show_results(snapshots, active=None, empty_message='No result', related=None, snapshot=None):
+    def show_results(snapshots, active=None, empty_message='No result', related=None, snapshot=None,
+                     *, pending_reference_labels=False):
         nonlocal result_resources, result_context, result_database_names, result_historical
+        nonlocal reference_labels_pending
+        reference_labels_pending = pending_reference_labels
         result_historical = snapshot is not None
         if snapshot is not None:
             active = (('database:' if snapshot.preferred_key.kind.value == 'database_resources' else '') +
@@ -465,12 +465,14 @@ def connection_page():
         displayed_names = names if names is not None else (
             readable_resource(kind, data, result_context, result_database_names, database_id=database_id)
             if data is not None else None)
+        is_form = kind == ResourceKind.FORM_SCHEMA and data is not None
+        lookup_pending = (is_form and not result_historical and names is None and service is not None
+                          and any(field.get('type') in ('reference', 'multiselectreference')
+                                  and field.get('defaultValue') for field in data.get('elements', [])))
+        if is_form and not lookup_pending and not reference_labels_pending:
+            update_reference_default_issues()
         render_result(empty_message)
-        if (kind == ResourceKind.FORM_SCHEMA and not result_historical and names is None
-                and data is not None and service is not None and any(
-            field.get('type') in ('reference', 'multiselectreference') and field.get('defaultValue')
-            for field in data.get('elements', [])
-        )):
+        if lookup_pending:
             asyncio.create_task(refresh_record_names(data, service, result_request, schema_request))
 
     async def refresh_record_names(data, current_service, request, source_request):
@@ -485,7 +487,19 @@ def connection_page():
                 or generation != command_list._evaluation_version or result_historical):
             return
         displayed_names = readable_resource(ResourceKind.FORM_SCHEMA, data, related, databases, record_labels=labels)
+        update_reference_default_issues()
         render_result()
+
+    def update_reference_default_issues():
+        nonlocal displayed_issues
+        code = 'unresolved_reference_default'
+        existing = tuple(issue for issue in displayed_issues if issue.code != code)
+        annotated_paths = {issue.path for issue in existing}
+        displayed_issues = existing + tuple(
+            Diagnostic('warning', f'Unresolved reference default {value!r}.', path, code)
+            for path, value in unresolved_reference_defaults(displayed_result, displayed_names)
+            if path not in annotated_paths
+        )
 
     def render_result(empty_message=None):
         empty_message = displayed_empty_message if empty_message is None else empty_message
@@ -552,10 +566,12 @@ def connection_page():
         if selected_index is None:
             # Background evaluation still refreshes the source display, but its
             # per-command messages belong to executions until a command is selected.
-            snapshots = report_schemas if report_version == command_list._evaluation_version else ([source_schema] if source_schema else [])
+            showing_report = report_version == command_list._evaluation_version
+            snapshots = report_schemas if showing_report else ([source_schema] if source_schema else [])
             show_results(snapshots or [], empty_message='Select a form to load its schema.',
-                         related=report_context if report_version == command_list._evaluation_version else None,
-                         snapshot=report_display if report_version == command_list._evaluation_version else command_list.applier.initial_display_state)
+                         related=report_context if showing_report else None,
+                         snapshot=report_display if showing_report else applier.initial_display_state,
+                         pending_reference_labels=not showing_report and not applier.initial_display_ready)
             if command_list.applier.initial_diagnostics:
                 console_message.set_text('\n'.join(item.console_line() for item in command_list.applier.initial_diagnostics))
             return
@@ -874,7 +890,10 @@ def connection_page():
             resources = await selected_service.get_database_resources(model_database_id)
             path = form_location(model_database_id, resources, model_id)['path']
             folder = '/' + path.lstrip('/')
-        record_labels = await load_default_record_labels(selected_service, model, related, {})
+        label_cache = {}
+        record_labels = await load_default_record_labels(selected_service, model, related, label_cache)
+        if initial is not None:
+            record_labels.update(await load_default_record_labels(selected_service, initial, related, label_cache))
         return dict(model=model, initial=initial, related=related,
                     database_names=names, folder=folder, record_labels=record_labels)
 
@@ -965,7 +984,6 @@ def connection_page():
 
         with ui.card().classes('workbench-panel command-list-panel w-full no-shadow flex flex-col'):
             command_list = CommandListManager(
-                resolve_schema=resolve_preview,
                 lookup_variable=lookup_variable,
                 form_service=PreviewFormService(),
                 on_selection_change=selection_changed,

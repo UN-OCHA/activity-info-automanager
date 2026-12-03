@@ -298,13 +298,22 @@ class ModifyFieldExecutionTests(unittest.TestCase):
             (form(element('geopoint')), {'geo_accuracy': -1}, 'geopoint'),
             (form(element()), {'required': True, 'hide_from_entry': True}, 'quantity'),
             (form(element('attachment', params={'captureMethods': ['FILE'], 'fileTypes': ['PDF']})),
-             {'upload_type': ['AUDIO']}, 'attachment'),
+             {'upload_type': ['AUDIO'], 'allowed_file_types': ['PDF']}, 'attachment'),
         ):
             with self.subTest(changes=changes):
                 target = 'Target' if kind == 'section' else 'target'
                 self.execute(source, changes, kind, target=target, success=False)
         source = form(element('attachment', params={'captureMethods': ['AUDIO']}))
         self.execute(source, {'upload_type': ['FILE'], 'allowed_file_types': ['PDF']}, 'attachment')
+
+    def test_attachment_file_types_follow_file_capture(self):
+        source = form(element('attachment', params={'captureMethods': ['FILE'], 'fileTypes': ['PDF']}))
+        cleared = self.execute(source, {'allowed_file_types': None}, 'attachment').schema
+        self.assertEqual(cleared['elements'][0]['typeParameters']['fileTypes'], [])
+        disabled = self.execute(source, {'upload_type': ['CAMERA']}, 'attachment').schema
+        self.assertNotIn('fileTypes', disabled['elements'][0]['typeParameters'])
+        enabled = self.execute(disabled, {'upload_type': ['FILE', 'CAMERA']}, 'attachment').schema
+        self.assertEqual(enabled['elements'][0]['typeParameters']['fileTypes'], [])
 
     def test_translation_partial_changes_and_disable(self):
         source = form(element('FREE_TEXT', params={'translationConfig': {'fieldId': 'translated', 'languages': ['fr'], 'extra': 1}}))

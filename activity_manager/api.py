@@ -23,6 +23,7 @@ from activity_info_api_client.models.query_rows_request import QueryRowsRequest
 from activity_info_api_client.models.query_rows_response_200_item import QueryRowsResponse200Item
 
 from .schema_names import schemas_from_tree
+from .schema_change import omit_disabled_schema_settings
 from .schema_identity import prepare_schema_for_write
 from .endpoint_evidence import EndpointFailure, EndpointReceipt, FailureKind, Observation, WriteEvidence
 from .resource_state import (
@@ -53,7 +54,22 @@ class ActivityInfoService:
         if self._http_client.is_closed:
             raise ValueError('The connection is closed. Connect again.')
         try:
-            response = await endpoint.asyncio_detailed(client=self.client, **kwargs)
+            if endpoint in (get_form_schema, get_form_tree):
+                response = await self._http_client.request(**endpoint._get_kwargs(**kwargs))
+                if response.status_code == 200:
+                    data = response.json()
+                    if not isinstance(data, dict):
+                        raise ValueError('Expected a form schema or form tree object.')
+                    if endpoint is get_form_schema:
+                        omit_disabled_schema_settings(data)
+                        return FormSchema.from_dict(data)
+                    if isinstance(data.get('forms'), dict):
+                        for schema in schemas_from_tree(data).values():
+                            omit_disabled_schema_settings(schema)
+                    return FormTree.from_dict(data)
+                response = endpoint._build_response(client=self.client, response=response)
+            else:
+                response = await endpoint.asyncio_detailed(client=self.client, **kwargs)
         except errors.UnexpectedStatus as exc:
             response_text = exc.content.decode(errors='replace').strip()
             detail = f' Server response: {response_text[:500]}' if response_text else ''
@@ -208,7 +224,14 @@ class ActivityInfoService:
                 message += f': {str(detail)[:1000]}'
             return None, EndpointFailure(kind, message, receipt)
         try:
-            parsed = endpoint._parse_response(client=self.client, response=response)
+            if model is FormSchema:
+                data = response.json()
+                if not isinstance(data, dict):
+                    raise ValueError('Expected a form schema object.')
+                omit_disabled_schema_settings(data)
+                parsed = FormSchema.from_dict(data)
+            else:
+                parsed = endpoint._parse_response(client=self.client, response=response)
             if not isinstance(parsed, model):
                 raise ValueError('Unexpected response model.')
             data = parsed.to_dict()

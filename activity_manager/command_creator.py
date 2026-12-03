@@ -289,7 +289,7 @@ class _ParameterEditor:
         if self.control is not None:
             if was_relevant and not self.relevant:
                 self.control.set_value(
-                    [] if definition.control == 'multi_select'
+                    list(definition.default or []) if definition.control == 'multi_select'
                     else False if definition.control in ('boolean', 'toggle')
                     else definition.default if definition.control in ('text', 'single_select') else None
                 )

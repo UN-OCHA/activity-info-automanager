@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, patch
 
 from activity_info_api_client.models.form_schema import FormSchema
 
-from activity_manager.schema_change import compare_schemas
+from activity_manager.schema_change import _as_form_schema, compare_schemas
 from test.execution_fixtures import execute_schema_fixture
 from test.test_add_field import schema
 
@@ -22,6 +22,125 @@ def with_default(value, field_type='reference', form_id='people'):
 
 
 class DefaultComparisonTests(unittest.TestCase):
+    def test_disabled_translation_configs_match_but_incomplete_configs_are_invalid(self):
+        baseline = schema()
+        expected = _as_form_schema(baseline, 'expected')
+        for config in (None, {}, {'fieldId': 'target', 'languages': ['fr']}):
+            candidate = deepcopy(baseline)
+            candidate['elements'][0]['typeParameters'] = {'translationConfig': config}
+            observed = _as_form_schema(candidate, 'observed')
+            comparison = compare_schemas(expected, observed)
+            self.assertEqual(comparison.matches, not config, comparison.summary)
+        for config in ({'languages': ['fr']}, {'fieldId': 'target', 'languages': []}):
+            candidate['elements'][0]['typeParameters'] = {'translationConfig': config}
+            with self.assertRaisesRegex(ValueError, 'form schema is invalid'):
+                _as_form_schema(candidate, 'observed')
+
+    def test_empty_lookup_configs_match_missing_and_null(self):
+        expected = with_default(None)
+        params = expected['elements'][-1]['typeParameters']
+        params['lookupConfigs'] = []
+        for lookup in ({}, {'lookupConfigs': None},
+                       {'lookupConfigs': [{'id': 'lookup', 'lookupLabel': 'Value', 'formula': '_id'}]}):
+            actual = deepcopy(expected)
+            actual['elements'][-1]['typeParameters'] = {'range': params['range'], **lookup}
+            for left, right in ((expected, actual), (actual, expected)):
+                comparison = compare_schemas(_as_form_schema(left, 'expected'), _as_form_schema(right, 'observed'))
+                self.assertEqual(comparison.matches, not lookup.get('lookupConfigs'), comparison.summary)
+
+    def test_blank_optional_text_and_formula_match_missing_and_null(self):
+        for name, nested in (('description', False), ('validationMessage', False),
+                             ('defaultValueFormula', False), ('inputMask', True)):
+            with self.subTest(name=name):
+                def with_property(value):
+                    result = schema()
+                    field = result['elements'][0]
+                    container = field.setdefault('typeParameters', {}) if nested else field
+                    container[name] = value
+                    return FormSchema.from_dict(result)
+
+                blank = with_property('  ')
+                self.assertTrue(compare_schemas(blank, with_property(None)).matches)
+                self.assertTrue(compare_schemas(blank, FormSchema.from_dict(schema())).matches)
+                self.assertFalse(compare_schemas(blank, with_property('nonblank')).matches)
+
+    def test_reference_defaults_ignore_stale_prefixes_but_compare_record_ids(self):
+        expected = FormSchema.from_dict(with_default(['old:first', 'people:second'], 'multiselectreference'))
+        for actual, matches in ((['people:first', 'other:second'], True),
+                                (['people:second', 'people:first'], False)):
+            comparison = compare_schemas(expected, FormSchema.from_dict(with_default(actual, 'multiselectreference')))
+            self.assertEqual(comparison.matches, matches, comparison.summary)
+
+    def test_empty_defaults_match_unset_and_formulas_preserve_meaning(self):
+        expected = schema()
+        expected['elements'][0].update(defaultValue='', validationCondition='(1 + 2 * 3) == 7')
+        for default in (None, [], {}, '  '):
+            actual = deepcopy(expected)
+            actual['elements'][0].update(defaultValue=default, validationCondition='1+((2*3))==7')
+            self.assertTrue(compare_schemas(FormSchema.from_dict(expected), FormSchema.from_dict(actual)).matches)
+        actual['elements'][0]['validationCondition'] = '(1+2)*3==7'
+        self.assertFalse(compare_schemas(FormSchema.from_dict(expected), FormSchema.from_dict(actual)).matches)
+        actual['elements'][0]['validationCondition'] = expected['elements'][0]['validationCondition']
+        del actual['elements'][0]['defaultValue']
+        self.assertTrue(compare_schemas(FormSchema.from_dict(expected), FormSchema.from_dict(actual)).matches)
+        actual['elements'][0]['defaultValue'] = 'text'
+        self.assertFalse(compare_schemas(FormSchema.from_dict(expected), FormSchema.from_dict(actual)).matches)
+
+    def test_true_default_flags_match_missing_and_null(self):
+        explicit = schema()
+        explicit['elements'][0].update(type='geopoint', dataEntryVisible=True, tableVisible=True,
+                                       typeParameters={'manualEntryAllowed': True})
+        for unset in ({}, {'dataEntryVisible': None, 'tableVisible': None,
+                           'typeParameters': {'manualEntryAllowed': None}}):
+            actual = deepcopy(explicit)
+            for key in ('dataEntryVisible', 'tableVisible', 'typeParameters'):
+                del actual['elements'][0][key]
+            actual['elements'][0].update(unset)
+            for expected, observed in ((explicit, actual), (actual, explicit)):
+                comparison = compare_schemas(FormSchema.from_dict(expected), FormSchema.from_dict(observed))
+                self.assertTrue(comparison.matches, comparison.summary)
+        actual['elements'][0]['typeParameters']['manualEntryAllowed'] = False
+        self.assertFalse(compare_schemas(FormSchema.from_dict(explicit), FormSchema.from_dict(actual)).matches)
+
+    def test_only_known_false_default_flags_match_unset_values(self):
+        for flags, match in (
+            ({'key': False, 'required': False, 'readOnly': False, 'unique': False,
+              'typeParameters': {'barcode': False}}, True),
+            ({'dataEntryVisible': False}, False),
+            ({'tableVisible': False}, False),
+            ({'typeParameters': {'manualEntryAllowed': False}}, False),
+            ({'typeParameters': {'key': False}}, False),
+            ({'unknownFlag': False}, False),
+        ):
+            with self.subTest(flags=flags):
+                unset = schema()
+                for name in flags:
+                    if name == 'required':
+                        unset['elements'][0][name] = None
+                    else:
+                        unset['elements'][0].pop(name, None)
+                explicit = deepcopy(unset)
+                explicit['elements'][0].update(flags)
+                for expected, actual in ((unset, explicit), (explicit, unset)):
+                    comparison = compare_schemas(FormSchema.from_dict(expected), FormSchema.from_dict(actual))
+                    self.assertEqual(comparison.matches, match, comparison.summary)
+
+    def test_empty_conditions_match_missing_and_null(self):
+        for name in ('relevanceCondition', 'requiredCondition', 'validationCondition'):
+            with self.subTest(name=name):
+                expected = schema()
+                expected['elements'][0][name] = ''
+                actual = deepcopy(expected)
+                del actual['elements'][0][name]
+                for condition in ({}, {name: None}, {name: '  '}):
+                    variant = deepcopy(actual)
+                    variant['elements'][0].update(condition)
+                    self.assertTrue(compare_schemas(FormSchema.from_dict(expected), FormSchema.from_dict(variant)).matches)
+                actual['elements'][0][name] = 'TRUE'
+                comparison = compare_schemas(FormSchema.from_dict(expected), FormSchema.from_dict(actual))
+                self.assertFalse(comparison.matches)
+                self.assertIn(name, comparison.summary)
+
     def test_enumerated_scalar_and_array_labels_match_ids_without_mutation(self):
         for ids, labels in [('yesId', 'Yes'), (['yesId', 'noId'], ['Yes', 'No'])]:
             expected, actual = with_default(ids, 'enumerated'), with_default(labels, 'enumerated')

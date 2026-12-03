@@ -80,6 +80,53 @@ class HeadlessApplierTests(unittest.TestCase):
 
 
 class AsyncApplierTests(unittest.IsolatedAsyncioTestCase):
+    async def test_authored_reference_defaults_use_target_ids_and_keep_existing_defaults(self):
+        source = form('a', 'A', elements=[
+            {'id': 'ref', 'code': 'REF', 'label': 'Reference', 'type': 'reference',
+             'typeParameters': {'range': [{'formId': 'target'}]}, 'defaultValue': 'original:record'},
+        ])
+        target = form('target', 'Target', elements=[
+            {'id': 'code', 'type': 'FREE_TEXT', 'key': True},
+        ])
+        target['recordLabelFieldId'] = 'name'
+        service = MemoryService([source, target])
+
+        async def query(query):
+            where = query['filter']
+            if where == '_id == "record"':
+                return [{'_id': 'record', 'name': 'Alice'}]
+            if where == 'name == "Alice"':
+                return [{'_id': 'record'}]
+            if where == 'code == "KEY-1"':
+                return [{'_id': 'record'}]
+            return []
+
+        service.query_rows = AsyncMock(side_effect=query)
+        for value, warning in [
+            ('original:record', None),
+            ('record', None),
+            ('Alice', None),
+            ('KEY-1', None),
+            ('original:missing', "'missing' is not present in 'target'"),
+            ('missing', "no record ID, label, or key value 'missing' was found in 'target'"),
+        ]:
+            with self.subTest(value=value):
+                commands = parse_command_text(
+                    'AddField(fieldCode="OTHER", label="Other")\n'
+                    f'ModifyField(fieldCode="REF", fieldType="reference", fieldVariant="reference", defaultValue="{value}")')
+                app = Applier(source, commands, form_service=service, related_schemas={'target': target})
+                await app.evaluate()
+                self.assertEqual(app.executions[0].schema['elements'][0]['defaultValue'], 'original:record')
+                self.assertEqual(app.executions[1].status, 'warning' if warning else 'applied', app.executions[1].message)
+                expected = 'original:record' if warning else 'target:record'
+                self.assertEqual(app.workspace.active_schema['elements'][0]['defaultValue'], expected)
+                if warning:
+                    self.assertIn(warning, app.executions[1].message)
+                    self.assertEqual(len(app.effects), 1)
+                else:
+                    self.assertEqual(app.executions[1].names_schema['elements'][0]['defaultValue'],
+                                     'Target:Alice')
+
     async def test_resolution_error_discards_schema_identities_effects_and_context(self):
         source = form('a', 'A')
         calls = 0

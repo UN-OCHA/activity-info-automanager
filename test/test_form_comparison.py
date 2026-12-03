@@ -31,6 +31,45 @@ def form(identity, fields, **properties):
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_disabled_translation_configs_only_clear_enabled_targets(self):
+        initial = form('initial', [
+            field('SAME'),
+            field('CLEAR', typeParameters={'translationConfig': {'fieldId': 'id_SAME', 'languages': ['fr']}}),
+        ])
+        for settings in ({}, {'translationConfig': None}, {'translationConfig': {}}):
+            with self.subTest(settings=settings):
+                model = form('model', [field(code, typeParameters=settings) for code in ('SAME', 'CLEAR')])
+                edits = [c for c in generate_commands(model, initial) if isinstance(c, ModifyFieldCommand)]
+                self.assertEqual([(c.field_code, c.changes) for c in edits], [('CLEAR', {'translation': False})])
+                result = edits[0].execute(initial)
+                self.assertFalse(result.application_failed, result.message)
+                self.assertNotIn('translationConfig', result.schema['elements'][1].get('typeParameters', {}))
+                commands = generate_commands(model, initial, options=ComparisonOptions(overwrite_missing=False))
+                self.assertFalse(any(isinstance(c, ModifyFieldCommand) for c in commands))
+        model['elements'][0]['typeParameters'] = {'translationConfig': {'languages': ['fr']}}
+        with self.assertRaisesRegex(ValueError, 'translationConfig requires'):
+            generate_commands(model, initial)
+
+    def test_lookup_configs_clear_populated_initial_only(self):
+        lookups = [{'id': 'lookup', 'lookupLabel': 'Value', 'formula': '_id'}]
+
+        def reference(code, params):
+            return field(code, 'reference', typeParameters={'range': [{'formId': 'target'}], **params})
+
+        initial = form('initial', [
+            reference('SAME', {'lookupConfigs': []}),
+            reference('CLEAR', {'lookupConfigs': lookups}),
+        ])
+        for empty in ({}, {'lookupConfigs': []}, {'lookupConfigs': None}):
+            with self.subTest(empty=empty):
+                model = form('model', [reference('SAME', empty), reference('CLEAR', empty)])
+                edits = [c for c in generate_commands(model, initial) if isinstance(c, ModifyFieldCommand)]
+                self.assertEqual([(c.field_code, c.changes) for c in edits],
+                                 [('CLEAR', {'lookup_fields': None})])
+                result = edits[0].execute(initial)
+                self.assertFalse(result.application_failed, result.message)
+                self.assertNotIn('lookupConfigs', result.schema['elements'][1]['typeParameters'])
+
     def test_pre_mapping_code_case_type_variant_and_uncoded(self):
         model = form('model', [field('A'), field('B', 'quantity'), field('C'), field(None)])
         initial = form('initial', [field('a'), field('B'),
@@ -100,6 +139,22 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(result['recordLabelFieldId'], 'id_C')
         self.assertEqual(result['label'], 'Initial')
 
+    def test_projected_order_skips_moves_after_adds_moves_and_pending_deletions(self):
+        model = form('model', [field('A'), field('B'), field('C'), field('D')])
+        initial = form('initial', [field('obsolete'), field('C'), field('A'), field('D')])
+        commands = generate_commands(model, initial)
+        self.assertEqual([c.field_code for c in commands if isinstance(c, MoveFieldCommand)], ['A'])
+        result = initial
+        for command in commands:
+            applied = command.execute(result)
+            self.assertFalse(applied.application_failed, applied.message)
+            result = applied.schema
+        self.assertEqual([f['code'] for f in result['elements']], ['A', 'B', 'C', 'D'])
+
+        already_ordered = form('initial', [field('A'), field('obsolete'), field('C'), field('D')])
+        commands = generate_commands(model, already_ordered)
+        self.assertFalse(any(isinstance(c, MoveFieldCommand) for c in commands))
+
     def test_unmatched_first_field_added_at_beginning_even_when_preserving(self):
         commands = generate_commands(form('model', [field('A')]), form('initial', []),
                                      options=ComparisonOptions(preserve_order=True))
@@ -121,15 +176,160 @@ class ComparisonTests(unittest.TestCase):
         changes = commands[0].changes
         self.assertIsNone(changes['description'])
         self.assertIsNone(changes['read_only'])
-        self.assertIsNone(changes['input_mask'])
-        self.assertFalse(changes['required'])
-        self.assertEqual(changes['label'], 'A')
+        self.assertNotIn('input_mask', changes)
+        self.assertNotIn('required', changes)
+        self.assertNotIn('label', changes)
         self.assertNotIn('default_formula', changes)
         self.assertIn('description=""', commands[0].to_syntax())
         retained = generate_commands(model, initial, options=ComparisonOptions(overwrite_missing=False))[0].changes
         self.assertNotIn('read_only', retained)
         self.assertNotIn('input_mask', retained)
         self.assertIn('description', retained)
+
+    def test_conditions_only_generate_edits_for_changed_fields(self):
+        def conditions(value):
+            return dict(relevanceCondition=value, requiredCondition=value, validationCondition=value, required=True)
+
+        model = form('model', [
+            field('EMPTY', **conditions('')),
+            field('CLEAR', **conditions('')),
+            field('SAME', **conditions('(id_EMPTY) == "yes"')),
+        ])
+        initial = form('initial', [
+            {**field('EMPTY', **conditions('')), 'id': 'initial_empty'},
+            field('CLEAR', **conditions('TRUE')),
+            field('SAME', **conditions('initial_empty=="yes"')),
+        ])
+        commands = generate_commands(model, initial, options=ComparisonOptions(overwrite_missing=False))
+        edits = [command for command in commands if isinstance(command, ModifyFieldCommand)]
+        self.assertEqual([(command.field_code, command.changes) for command in edits], [
+            ('CLEAR', {'relevance_condition': None, 'required_condition': None, 'validation_condition': None}),
+        ])
+        result = edits[0].execute(initial).schema
+        for name in ('relevanceCondition', 'requiredCondition', 'validationCondition'):
+            self.assertEqual(result['elements'][0][name], '')
+            self.assertNotIn(name, result['elements'][1])
+
+    def test_reference_defaults_match_by_record_id_or_resolved_name(self):
+        def reference(code, target, default):
+            return field(code, 'reference', typeParameters={'range': [{'formId': target}]}, defaultValue=default)
+
+        model = form('model', [reference('ID', 'target', 'stale:r'), reference('LABEL', 'target', 'target:one'),
+                              reference('CHANGE', 'target', 'target:one')])
+        initial = form('initial', [reference('ID', 'target', 'target:r'), reference('LABEL', 'initial_target', 'initial_target:two'),
+                                  reference('CHANGE', 'initial_target', 'initial_target:three')])
+        related = {key: {**form(key, []), 'label': 'Target'} for key in ('target', 'initial_target')}
+        commands = generate_commands(model, initial, related=related, record_labels={
+            ('target', 'one'): 'Name', ('initial_target', 'two'): 'Name', ('initial_target', 'three'): 'Other',
+        })
+        edits = [c for c in commands if isinstance(c, ModifyFieldCommand)]
+        self.assertEqual([(c.field_code, c.changes) for c in edits],
+                         [('CHANGE', {'default_value': 'target:one'})])
+
+    def test_blank_default_matches_empty_but_clears_populated_default(self):
+        model = form('model', [field('SAME', defaultValue=''), field('CLEAR', defaultValue='')])
+        initial = form('initial', [field('SAME'), field('CLEAR', defaultValue='text')])
+        commands = generate_commands(model, initial, options=ComparisonOptions(overwrite_missing=False))
+        edits = [c for c in commands if isinstance(c, ModifyFieldCommand)]
+        self.assertEqual([(c.field_code, c.changes) for c in edits],
+                         [('CLEAR', {'default_value': None})])
+
+    def test_blank_optional_text_and_formulas_only_clear_populated_properties(self):
+        model = form('model', [
+            field(code, description='', validationMessage='', defaultValueFormula='',
+                  typeParameters={'inputMask': ''}) for code in ('SAME', 'CLEAR')
+        ])
+        initial = form('initial', [
+            field('SAME'),
+            field('CLEAR', description='Help', validationMessage='Invalid', defaultValueFormula='"text"',
+                  typeParameters={'inputMask': 'XXX'}),
+        ])
+        commands = generate_commands(model, initial, options=ComparisonOptions(overwrite_missing=False))
+        edits = [c for c in commands if isinstance(c, ModifyFieldCommand)]
+        self.assertEqual([(c.field_code, c.changes) for c in edits], [
+            ('CLEAR', {'description': None, 'validation_message': None, 'default_formula': None, 'input_mask': None}),
+        ])
+
+    def test_attachment_comparison_preserves_capture_methods_when_model_has_none(self):
+        initial = form('initial', [field('ATTACH', 'attachment', typeParameters={'captureMethods': ['CAMERA']})])
+        for methods in (None, [], ['FILE']):
+            with self.subTest(methods=methods):
+                model = form('model', [field('ATTACH', 'attachment', typeParameters={'captureMethods': methods})])
+                commands = generate_commands(model, initial)
+                edits = [c.changes for c in commands if isinstance(c, ModifyFieldCommand)]
+                self.assertEqual(edits, [{'upload_type': ['FILE']}] if methods else [])
+        for value in ('[]', 'None', '""'):
+            with self.assertRaisesRegex(ValueError, 'Upload type requires at least one choice'):
+                parse_command_text(
+                    f'ModifyField(fieldCode="ATTACH", fieldType="attachment", uploadType={value})')
+
+    def test_attachment_comparison_enforces_file_types_presence(self):
+        for method, current, expected in (('FILE', {}, {'fileTypes': []}),
+                                          ('CAMERA', {'fileTypes': []}, {})):
+            with self.subTest(method=method):
+                model = form('model', [field('ATTACH', 'attachment',
+                                             typeParameters={'captureMethods': [method], **expected})])
+                initial = form('initial', [field('ATTACH', 'attachment',
+                                                 typeParameters={'captureMethods': [method], **current})])
+                commands = generate_commands(model, initial)
+                edit = next(c for c in commands if isinstance(c, ModifyFieldCommand))
+                result = edit.execute(initial)
+                self.assertFalse(result.application_failed, result.message)
+                self.assertEqual(result.schema['elements'][0]['typeParameters'],
+                                 {'captureMethods': [method], **expected})
+
+    def test_false_default_flags_match_unset_but_visibility_changes_are_retained(self):
+        model = form('model', [
+            field('SAME', key=False, unique=False, required=False, readOnly=None),
+            field('CHANGE', readOnly=False, dataEntryVisible=False, tableVisible=False),
+        ])
+        initial = form('initial', [field('SAME', readOnly=False), field('CHANGE', readOnly=True)])
+        commands = generate_commands(model, initial)
+        edits = [c for c in commands if isinstance(c, ModifyFieldCommand)]
+        self.assertEqual([(c.field_code, c.changes) for c in edits], [
+            ('CHANGE', {'read_only': False, 'hide_from_entry': True, 'hide_in_table': True}),
+        ])
+
+    def test_visible_defaults_match_unset_but_explicit_visible_can_unhide(self):
+        model = form('model', [
+            field('SAME', dataEntryVisible=True, tableVisible=None),
+            field('UNHIDE', dataEntryVisible=True, tableVisible=True),
+        ])
+        initial = form('initial', [
+            field('SAME', tableVisible=True),
+            field('UNHIDE', dataEntryVisible=False, tableVisible=False),
+        ])
+        commands = generate_commands(model, initial, options=ComparisonOptions(overwrite_missing=False))
+        edits = [c for c in commands if isinstance(c, ModifyFieldCommand)]
+        self.assertEqual([(c.field_code, c.changes) for c in edits], [
+            ('UNHIDE', {'hide_from_entry': False, 'hide_in_table': False}),
+        ])
+
+    def test_geopoint_manual_entry_edits_match_executor_defaults(self):
+        def geopoint(code, **params):
+            return field(code, 'geopoint', typeParameters=params)
+
+        model = form('model', [
+            geopoint('SAME', manualEntryAllowed=True),
+            geopoint('ENABLE'),
+            geopoint('DISABLE', manualEntryAllowed=False),
+        ])
+        initial = form('initial', [
+            geopoint('SAME', manualEntryAllowed=None),
+            geopoint('ENABLE', manualEntryAllowed=False, requiredAccuracy=3),
+            geopoint('DISABLE'),
+        ])
+        commands = generate_commands(model, initial)
+        edits = [c for c in commands if isinstance(c, ModifyFieldCommand)]
+        self.assertEqual([(c.field_code, c.changes['manual_entry_allowed']) for c in edits],
+                         [('ENABLE', True), ('DISABLE', False)])
+        result = initial
+        for command in edits:
+            applied = command.execute(result)
+            self.assertFalse(applied.application_failed, applied.message)
+            result = applied.schema
+        self.assertEqual([f['typeParameters'].get('manualEntryAllowed') for f in result['elements']],
+                         [None, True, False])
 
     def test_manual_mapping_uncoded_selector_and_one_to_one_validation(self):
         model = form('model', [field('A'), field('B')])

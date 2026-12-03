@@ -130,7 +130,8 @@ class AddModifyFieldTests(unittest.IsolatedAsyncioTestCase):
     def test_creator_shares_add_field_rules(self):
         self.assertEqual(
             tuple(replace(parameter, parse_text=None) for parameter in ADD_MODIFY_FIELD.parameters),
-            ADD_FIELD.parameters,
+            tuple(replace(parameter, required=False, default=None) if parameter.key == 'upload_type'
+                  else parameter for parameter in ADD_FIELD.parameters),
         )
 
     def test_creator_authors_command_that_can_add_or_modify(self):

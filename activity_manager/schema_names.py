@@ -57,10 +57,15 @@ def join_text(parts):
     return SubstitutedText(''.join(parts), spans)
 
 
+def single_key_field_id(form):
+    keys = [field.get('id') for field in form.get('elements', []) if field.get('key')]
+    return keys[0] if len(keys) == 1 else None
+
+
 async def substitute_record_id(service, form_id, record_id, related_schemas, cache=None):
     """Resolve a record label, retaining the record ID on absent/unavailable data."""
     form = related_schemas.get(form_id) or {}
-    label_field = form.get('recordLabelFieldId')
+    label_field = form.get('recordLabelFieldId') or single_key_field_id(form)
     if not label_field:
         return record_id
     key = (form_id, record_id, label_field)
@@ -83,6 +88,22 @@ async def substitute_record_id(service, form_id, record_id, related_schemas, cac
     return label
 
 
+def reference_default_target(field, value):
+    if not isinstance(value, str):
+        return None
+    prefix, _, record_id = value.partition(':')
+    if not prefix or not record_id:
+        return None
+    ranges = (field.get('typeParameters') or {}).get('range') or []
+    if len(ranges) == 1:
+        target = ranges[0].get('formId')
+    elif not ranges or any(entry.get('formId') == prefix for entry in ranges):
+        target = prefix
+    else:
+        return None
+    return (target, record_id) if target else None
+
+
 async def load_default_record_labels(service, schema, related_schemas, cache):
     forms = dict(related_schemas)
     forms[schema.get('id')] = schema
@@ -92,9 +113,10 @@ async def load_default_record_labels(service, schema, related_schemas, cache):
             continue
         defaults = field.get('defaultValue', [])
         for value in defaults if isinstance(defaults, list) else [defaults]:
-            if isinstance(value, str) and ':' in value:
-                form_id, record_id = value.split(':', 1)
-                labels[(form_id, record_id)] = await substitute_record_id(
+            identity = reference_default_target(field, value)
+            if identity is not None:
+                form_id, record_id = identity
+                labels[identity] = await substitute_record_id(
                     service, form_id, record_id, forms, cache)
     return labels
 
@@ -233,10 +255,17 @@ def readable_schema(schema, related_schemas=None, database_names=None, *, formul
                 matches = [option for option in params.get('values', []) if option.get('id') == value]
                 if len(matches) == 1 and matches[0].get('label'):
                     return substitution(matches[0]['label'], value)
-            if not _to_ids and element.get('type') in ('reference', 'multiselectreference') and ':' in value:
-                form_id, record_id = value.split(':', 1)
-                label = (record_labels or {}).get((form_id, record_id), record_id)
-                return join_text([form_name(form_id), ':', substitution(label, record_id)])
+            if not _to_ids and element.get('type') in ('reference', 'multiselectreference'):
+                identity = reference_default_target(element, value)
+                if identity is not None:
+                    form_id, record_id = identity
+                    prefix = value.split(':', 1)[0]
+                    name = form_name(form_id)
+                    displayed_form = prefix
+                    if isinstance(name, SubstitutedText):
+                        displayed_form = substitution(f'{name}*' if prefix != form_id else name, prefix)
+                    label = (record_labels or {}).get(identity, record_id)
+                    return join_text([displayed_form, ':', substitution(label, record_id)])
             return value
         if 'defaultValue' in element:
             value = element['defaultValue']
@@ -264,6 +293,22 @@ def unresolved_formula_references(schema, related_schemas=None):
     failures = []
     readable_schema(schema, related_schemas, formulas_only=True, _unresolved=failures)
     return failures
+
+
+def unresolved_reference_defaults(schema, names):
+    """Yield paths for reference defaults with a missing form name or record label."""
+    for index, (field, display) in enumerate(zip(schema.get('elements', []), names.get('elements', []))):
+        if field.get('type') not in ('reference', 'multiselectreference') or 'defaultValue' not in field:
+            continue
+        path = ('elements', index, 'defaultValue')
+        raw, readable = field['defaultValue'], display['defaultValue']
+        if isinstance(raw, list):
+            values = ((path + (n,), value, label) for n, (value, label) in enumerate(zip(raw, readable)))
+        else:
+            values = ((path, raw, readable),)
+        for item_path, value, label in values:
+            if value is not None and len(getattr(label, 'spans', ())) != 2:
+                yield item_path, value
 
 
 def schema_with_ids(schema, related_schemas=None, reference_defaults=None):
@@ -298,16 +343,30 @@ async def substitute_record_label(service, form_id, label, related_schemas):
     label_field = (related_schemas.get(form_id) or {}).get('recordLabelFieldId')
     if not label_field or type(label) not in (str, int, float):
         return label
-    rows = await service.query_rows({
-        'rowSources': [{'rootFormId': form_id}],
-        'columns': [{'id': '_id', 'formula': '_id'}],
-        'filter': f'{label_field} == {json.dumps(label, ensure_ascii=False, allow_nan=False)}',
-    })
+    rows = await query_record_ids(service, form_id, label_field, label)
     identity = rows[0].get('_id') if rows else None
     return f'{form_id}:{identity}' if isinstance(identity, str) and identity else label
 
 
-async def resolve_reference_defaults(service, schema, related_schemas, cache=None, *, strict=False):
+async def query_record_ids(service, form_id, field_id, value):
+    return await service.query_rows({
+        'rowSources': [{'rootFormId': form_id}],
+        'columns': [{'id': '_id', 'formula': '_id'}],
+        'filter': f'{field_id} == {json.dumps(value, ensure_ascii=False, allow_nan=False)}',
+    })
+
+
+class MissingReferenceDefault(ValueError):
+    """An authored default cannot be applied to the configured target."""
+
+
+async def reference_record_exists(service, form_id, record_id):
+    rows = await query_record_ids(service, form_id, '_id', record_id)
+    return any(row.get('_id') == record_id for row in rows)
+
+
+async def resolve_reference_defaults(service, schema, related_schemas, cache=None, *, strict=False,
+                                     authored=False):
     """Resolve scalar/multiple reference labels on a copy; strict mode rejects failures."""
     result = deepcopy(schema)
     forms = dict(related_schemas)
@@ -333,6 +392,27 @@ async def resolve_reference_defaults(service, schema, related_schemas, cache=Non
                 if strict:
                     fail()
                 return value
+            if authored and isinstance(value, str):
+                prefix, separator, record_id = value.partition(':')
+                if separator:
+                    targets = [entry.get('formId') for entry in ranges]
+                    if prefix and record_id and prefix in targets:
+                        return value
+                    if prefix and record_id and len(targets) == 1:
+                        try:
+                            exists = await reference_record_exists(service, form_id, record_id)
+                        except ValueError as exc:
+                            raise MissingReferenceDefault(
+                                f'Command cannot execute: could not verify record {record_id!r} in {form_id!r}: {exc}'
+                            ) from exc
+                        if exists:
+                            return f'{form_id}:{record_id}'
+                        raise MissingReferenceDefault(
+                            f'Command cannot execute: default record {record_id!r} is not present in {form_id!r}.')
+                    raise MissingReferenceDefault(
+                        f'Command cannot execute: reference default {value!r} does not identify a record in a configured target.')
+                if len(ranges) == 1 and value and await reference_record_exists(service, form_id, value):
+                    return f'{form_id}:{value}'
             if isinstance(value, str) and value.startswith(f'{form_id}:'):
                 if strict and not value.removeprefix(f'{form_id}:'):
                     fail()
@@ -342,6 +422,22 @@ async def resolve_reference_defaults(service, schema, related_schemas, cache=Non
                 cache[key] = await substitute_record_label(service, form_id, value, forms)
             if strict and not (isinstance(cache[key], str) and cache[key].startswith(f'{form_id}:')
                                and cache[key].removeprefix(f'{form_id}:')):
+                if authored:
+                    if len(ranges) == 1:
+                        target = forms.get(form_id) or {}
+                        key_field = single_key_field_id(target)
+                        if key_field and key_field != target.get('recordLabelFieldId'):
+                            rows = await query_record_ids(service, form_id, key_field, value)
+                            if len(rows) > 1:
+                                raise MissingReferenceDefault(
+                                    f'Command cannot execute: key value {value!r} matched multiple records in {form_id!r}.')
+                            identity = rows[0].get('_id') if rows else None
+                            if isinstance(identity, str) and identity:
+                                return f'{form_id}:{identity}'
+                            raise MissingReferenceDefault(
+                                f'Command cannot execute: no record ID, label, or key value {value!r} was found in {form_id!r}.')
+                    raise MissingReferenceDefault(
+                        f'Command cannot execute: no record ID or label {value!r} was found in {form_id!r}.')
                 fail()
             return cache[key]
 

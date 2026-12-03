@@ -3,7 +3,6 @@
 from dataclasses import replace
 
 from .move_field import MOVE_FIELD
-from ..command_creator import ParameterDefinition as P
 
 from ..field_parameters import (
     configure_field_parameters,
@@ -35,6 +34,8 @@ ADD_FIELD_PARAMETER_OVERRIDES = {
     'reverse_reference_field': {'required_when': for_types('reversereference')},
     'lookup_fields.formula': {'required': True},
     'lookup_fields.label': {'required': True},
+    'manual_entry_allowed': {'default': True},
+    'upload_type': {'required': True, 'default': ['FILE']},
 }
 
 _FIELD_PARAMETERS = configure_field_parameters(ADD_FIELD_PARAMETER_OVERRIDES)
@@ -42,6 +43,4 @@ ADD_FIELD_PARAMETERS = (
     replace(MOVE_FIELD.parameters[1], required=False, blank_action='unset'),
     replace(MOVE_FIELD.parameters[2], key='before_after_field'),
     *_FIELD_PARAMETERS,
-    P('manual_entry_allowed', 'Allow manual coordinate entry', 'boolean',
-      default=True, visible_when=for_types('geopoint')),
 )

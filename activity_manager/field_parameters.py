@@ -120,6 +120,21 @@ def parameter_applies(key, values):
     return True
 
 
+def validate_upload_type(value):
+    return None if value else 'Upload type requires at least one choice.'
+
+
+def has_file_capture(parameters):
+    return 'FILE' in (parameters.get('captureMethods') or ())
+
+
+def set_attachment_file_types(parameters, file_types):
+    if has_file_capture(parameters):
+        parameters['fileTypes'] = list(file_types or [])
+    else:
+        parameters.pop('fileTypes', None)
+
+
 def applies(key):
     return lambda values: parameter_applies(key, values)
 
@@ -173,11 +188,13 @@ FIELD_PARAMETERS = (
       visible_when=applies('metadata'),
       help='Server-maintained author field; the user reference, read-only flag, and reserved ID are set automatically.'),
     P('units', 'Units', 'text', visible_when=for_types('quantity')),
-    P('upload_type', 'Upload type', 'multi_select', options=UPLOAD_TYPES, visible_when=for_types('attachment')),
+    P('upload_type', 'Upload type', 'multi_select', options=UPLOAD_TYPES, visible_when=for_types('attachment'),
+      validate=validate_upload_type, help='Select at least one capture method.'),
     P('attachment_cardinality', 'Attachment cardinality', 'single_select',
       options=('single', 'multiple'), option_labels={'single': 'Single', 'multiple': 'Multiple'},
       visible_when=lambda values: False),
     P('allowed_file_types', 'Allowed file types', 'multi_select', options=FILE_TYPES,
+      help='Leave the selection empty to allow any file type.',
       visible_when=lambda values: for_types('attachment')(values)
       and (values.get('upload_type') is None or 'FILE' in values.get('upload_type', []))),
     P('geo_accuracy', 'Geo accuracy (meters)', 'text', value_type='number', visible_when=for_types('geopoint')),
@@ -210,6 +227,8 @@ FIELD_PARAMETERS = (
            'formId:recordId or record labels for references.'),
     P('default_formula', 'Default formula', 'combobox', multiline=True, option_source='field_codes',
       visible_when=applies('default_formula')),
+    P('manual_entry_allowed', 'Allow manual coordinate entry', 'boolean',
+      visible_when=for_types('geopoint')),
 )
 
 _COMMON_CONTROLS = {
@@ -232,7 +251,7 @@ FIELD_ARGUMENT_NAMES = (
     'translationField', 'translationLanguage', 'indentationLevel', 'prefixFormula',
     'inputMask', 'barcode', 'calculationFormula', 'metadata', 'units', 'uploadType', 'attachmentCardinality',
     'allowedFileTypes', 'geoAccuracy', 'optionList', 'referencedForm', 'reverseReferenceField', 'lookupFields',
-    'defaultValue', 'defaultFormula',
+    'defaultValue', 'defaultFormula', 'manualEntryAllowed',
 )
 FIELD_ARGUMENTS = dict(zip((parameter.key for parameter in FIELD_PARAMETERS), FIELD_ARGUMENT_NAMES, strict=True))
 

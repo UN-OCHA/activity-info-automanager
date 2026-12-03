@@ -31,6 +31,8 @@ def configure(parameter):
         return replace(parameter, label='Match referenced form',
                        visible_when=for_types('reference', 'multiselectreference', 'subform', 'reversereference'),
                        help='Optional match by form ID, local name, or Database/Form.')
+    if key == 'upload_type':
+        return replace(parameter, blank_action='empty')
     if key in ('key', 'unique'):
         return replace(parameter, visible_when=lambda values: parameter_applies(key, values)
                        and not for_types('serial')(values))

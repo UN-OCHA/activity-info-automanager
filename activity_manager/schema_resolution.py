@@ -11,7 +11,7 @@ from .command_execution import Diagnostic, ExecutionResult
 from .schema_names import (
     resolve_form_names, schema_with_ids, resolve_reference_defaults,
     readable_schema, load_default_record_labels,
-    unresolved_formula_references, referenced_form_ids,
+    unresolved_formula_references, referenced_form_ids, MissingReferenceDefault,
 )
 
 
@@ -61,12 +61,14 @@ class CachedResolutionService:
         return await self._read('query_rows', query)
 
 
-async def resolve_command_schema(service, schema, related, database_names, reference_defaults, cache, *, source_schema=None):
+async def resolve_command_schema(service, schema, related, database_names, reference_defaults, cache, *,
+                                 source_schema=None, previous_schema=None, explicit_default_field=None):
     diagnostics = []
     result = deepcopy(schema)
     try:
         return await _resolve_command_schema(service, result, related, database_names, reference_defaults,
-                                             cache, diagnostics, referenced_form_ids(source_schema))
+                                             cache, diagnostics, referenced_form_ids(source_schema),
+                                             previous_schema, explicit_default_field)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -74,9 +76,12 @@ async def resolve_command_schema(service, schema, related, database_names, refer
         return ExecutionResult(result, tuple(diagnostics))
 
 
-async def _resolve_command_schema(service, result, related, database_names, reference_defaults, cache, issues, known_form_ids):
+async def _resolve_command_schema(service, result, related, database_names, reference_defaults, cache, issues,
+                                  known_form_ids, previous_schema, explicit_default_field):
     """Resolve without generating identities and accumulate ordered diagnostics."""
     service = CachedResolutionService(service, cache)
+    previous_fields = {field['id']: field for field in (previous_schema or {}).get('elements', [])}
+    missing_default = False
 
     def issue(path, message):
         issues.append(Diagnostic('error', message, tuple(path)))
@@ -125,18 +130,27 @@ async def _resolve_command_schema(service, result, related, database_names, refe
                 if not isinstance(value, str) or value not in identities:
                     path = prefix + ('defaultValue',) + ((n,) if isinstance(values, list) else ())
                     issue(path, f'Field {label!r}: option default {value!r} could not resolve to exactly one option.')
-        if field.get('type') in ('reference', 'multiselectreference') and 'defaultValue' in field:
+        previous = previous_fields.get(field.get('id'), {})
+        unchanged_default = (previous_schema is not None and field.get('id') != explicit_default_field
+                             and 'defaultValue' in previous and previous['defaultValue'] == field.get('defaultValue'))
+        if (field.get('type') in ('reference', 'multiselectreference') and 'defaultValue' in field
+                and not unchanged_default):
             values = field['defaultValue']
             converted = []
             for n, value in enumerate(values if isinstance(values, list) else [values]):
                 one_field = {**field, 'defaultValue': value}
+                path = prefix + ('defaultValue',) + ((n,) if isinstance(values, list) else ())
                 try:
                     one = await resolve_reference_defaults(service, {**result, 'elements': [one_field]},
-                                                           related, reference_defaults, strict=True)
+                                                           related, reference_defaults, strict=True,
+                                                           authored=previous_schema is not None)
                     converted.append(one['elements'][0]['defaultValue'])
+                except MissingReferenceDefault as exc:
+                    converted.append(value)
+                    issues.append(Diagnostic('warning', str(exc), path, 'missing_reference_default'))
+                    missing_default = True
                 except ValueError as exc:
                     converted.append(value)
-                    path = prefix + ('defaultValue',) + ((n,) if isinstance(values, list) else ())
                     issue(path, str(exc))
             field['defaultValue'] = converted if isinstance(values, list) else converted[0]
 
@@ -171,4 +185,4 @@ async def _resolve_command_schema(service, result, related, database_names, refe
                 label_cache[(form_id, identity.removeprefix(f'{form_id}:'), label_field)] = str(label)
     labels = await load_default_record_labels(service, result, related, label_cache)
     names = readable_schema(result, related, database_names, record_labels=labels)
-    return ExecutionResult(result, tuple(issues), names, record_labels=freeze(labels))
+    return ExecutionResult(result, tuple(issues), names, record_labels=freeze(labels), skipped=missing_default)

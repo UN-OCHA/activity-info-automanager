@@ -22,6 +22,7 @@ from activity_manager.commands import (
 )
 from activity_manager.listbox import DatabaseListbox
 from activity_manager.page import connection_page
+from activity_manager.resource_state import ResourceKey
 from activity_manager.schema_change import compare_schemas, schemas_match
 from test.execution_fixtures import execute_schema_fixture
 from activity_info_api_client.models.add_update_form_response import AddUpdateFormResponse
@@ -127,6 +128,41 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             service = ActivityInfoService(DEFAULT_BASE_URL, 'test-token')
             self.assertEqual(await service.get_form_schema('form-1'), payload)
             await service.aclose()
+
+    async def test_disabled_configs_decode_in_schema_tree_and_executor_reads(self):
+        form_id = 'form-1'
+        schema = dict(id=form_id, label='Survey', schemaVersion=3, databaseId='db', elements=[
+            dict(id='ref', label='Lookup', type='reference', required=False,
+                 typeParameters={'lookupConfigs': None, 'range': [{'formId': 'people'}]}),
+            dict(id='empty_translation', label='Text', type='FREE_TEXT', required=False,
+                 typeParameters={'translationConfig': {}}),
+            dict(id='null_translation', label='Other text', type='FREE_TEXT', required=False,
+                 typeParameters={'translationConfig': None}),
+        ])
+        permissions = dict(view=True, createRecord=True, editRecord=True, deleteRecord=True)
+        tree = dict(root=form_id, forms={form_id: dict(id=form_id, schema=schema, permissions=permissions)})
+        original = httpx.AsyncClient
+
+        def handler(request):
+            payload = tree if request.url.path.endswith('/tree') else schema
+            return httpx.Response(200, json=payload)
+
+        with patch('activity_info_api_client.client.httpx.AsyncClient',
+                   side_effect=lambda **kwargs: original(transport=httpx.MockTransport(handler), **kwargs)):
+            service = ActivityInfoService(DEFAULT_BASE_URL, 'test-token')
+            try:
+                selected = await service.get_form_schema(form_id)
+                related = await service.get_form_tree(form_id)
+                observed = await service.observe_resource(ResourceKey.form(form_id))
+                self.assertIsNone(observed.failure)
+                self.assertEqual(selected, related[form_id])
+                self.assertEqual(selected, observed.state.payload.to_dict())
+                self.assertNotIn('lookupConfigs', selected['elements'][0]['typeParameters'])
+                for field in selected['elements'][1:]:
+                    self.assertNotIn('translationConfig', field['typeParameters'])
+                self.assertIsNone(json.loads(observed.receipt.content)['elements'][0]['typeParameters']['lookupConfigs'])
+            finally:
+                await service.aclose()
 
     async def test_databases_and_empty_result(self):
         result = await self.fetch(200, [

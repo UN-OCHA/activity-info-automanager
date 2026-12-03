@@ -125,16 +125,23 @@ class StandardFieldTests(unittest.TestCase):
                                   upload_type=['FILE', 'AUDIO', 'FILE'], allowed_file_types=['PDF', 'AUDIO'])
         field = self.roundtrip(command)
         self.assertEqual(field['typeParameters'], {'captureMethods': ['FILE', 'AUDIO'], 'fileTypes': ['PDF', 'AUDIO'], 'cardinality': 'multiple'})
-        empty = self.roundtrip(AddFieldCommand('files', 'Files', field_type='attachment',
-                                               upload_type=[], allowed_file_types=[]))
-        self.assertEqual(empty['typeParameters'], {'captureMethods': [], 'fileTypes': [], 'cardinality': 'multiple'})
+        rejected = AddFieldCommand('files', 'Files', field_type='attachment', upload_type=[]).execute(schema())
+        self.assertTrue(rejected.application_failed)
+        self.assertIn('at least one choice', rejected.message)
+        unrestricted = self.roundtrip(AddFieldCommand('files', 'Files', field_type='attachment', allowed_file_types=[]))
+        self.assertEqual(unrestricted['typeParameters'],
+                         {'captureMethods': ['FILE'], 'fileTypes': [], 'cardinality': 'multiple'})
         for cardinality in ('single', 'multiple'):
             with self.subTest(cardinality=cardinality):
                 command = AddFieldCommand('files', 'Files', field_type='attachment',
                                           attachment_cardinality=cardinality)
-                self.assertEqual(self.roundtrip(command)['typeParameters'], {'cardinality': cardinality})
+                self.assertEqual(self.roundtrip(command)['typeParameters'],
+                                 {'cardinality': cardinality, 'captureMethods': ['FILE'], 'fileTypes': []})
                 target = prepare_schema_for_put(command.execute(schema()).schema)
                 self.assertEqual(FormSchema.from_dict(target).to_dict(), target)
+        camera = self.roundtrip(AddFieldCommand('files', 'Files', field_type='attachment',
+                                                upload_type=['CAMERA'], allowed_file_types=[]))
+        self.assertNotIn('fileTypes', camera['typeParameters'])
 
     def test_options_defaults_and_lookup_ids_are_deferred_and_consistent(self):
         selection = AddFieldCommand('choice', 'Choice', field_type='enumerated',
@@ -393,10 +400,11 @@ class ExpandedEditorTests(unittest.TestCase):
         self.assertNotIn('attachment_cardinality', creator.values())
         command = ADD_FIELD.create_command(creator.values())
         self.assertEqual(command.execute(schema()).schema['elements'][-1]['typeParameters']['cardinality'], 'multiple')
-        self.assertNotIn('upload_type', creator.values())
-        creator.activations['upload_type'].set_value(True)
-        creator._parameter_changed(None)
-        self.assertEqual(creator.values()['upload_type'], [])
+        self.assertEqual(creator.values()['upload_type'], ['FILE'])
+        self.assertFalse(creator.activations['upload_type'].visible)
+        creator.controls['upload_type'].set_value([])
+        with self.assertRaisesRegex(ValueError, 'Upload type requires at least one choice'):
+            creator.values()
         creator.controls['upload_type'].set_value(['FILE', 'CAMERA'])
         creator._parameter_changed(None)
         self.assertTrue(creator.parameter_containers['allowed_file_types'].visible)

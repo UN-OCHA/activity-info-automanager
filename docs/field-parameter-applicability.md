@@ -58,7 +58,7 @@ field is the code of a different field of the same type in the form.
 | reference, User | References `<databaseId>@users`. No Lookup Fields. |
 | reference, Metadata | Choose Added by / Last edited by; target, read-only behaviour and reserved identity are automatic. No ordinary reference settings. |
 | multiselectreference | Referenced form only. No Lookup Fields. |
-| attachment | Upload type; Allowed file types for FILE capture. Cardinality is `multiple`, without a control. |
+| attachment | Upload type requires at least one capture method. Allowed file types applies to FILE capture. Cardinality is `multiple`, without a control. |
 | geopoint | Geo accuracy. Default value holds latitude and longitude. |
 | serial | Prefix formula. Key and Unique fixed true. |
 | calculated | Calculation formula. |
@@ -82,6 +82,8 @@ field is the code of a different field of the same type in the form.
   database virtual users form (`<databaseId>@users`) at application time.
 - Creator edits omit inapplicable drafts. This map is not a blanket migration or
   prohibition on legacy properties in existing schemas or text commands.
+- Attachment Upload type maps to `typeParameters.captureMethods`. AddField defaults to `["FILE"]` when omitted. ModifyField and AddModifyField leave an existing field's capture methods alone when `uploadType` is omitted and require at least one choice when it is supplied. Form Comparison preserves existing capture methods if the model has none configured.
+- Attachment settings include `typeParameters.fileTypes` whenever capture methods include `FILE`. An empty selection writes `[]`, which allows any file type. Removing `FILE` also removes `fileTypes`. This applies when creating the attachment or editing its capture methods or allowed file types.
 - Attachment cardinality remains parseable for existing text commands; newly
   created fields default to multiple. Legacy presentation values remain parseable.
 - API `required=false` can remain present even when Required is not exposed; an

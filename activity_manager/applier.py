@@ -93,9 +93,10 @@ class Applier:
         self.initial_diagnostics = ()
         self._initial_context_loaded = False
         self.initial_display_state = self._capture_context()
+        self.initial_display_ready = False
         self.executions = [CommandExecution('not_executed', None, 'Waiting for the previous command.')
                            for _ in self.commands]
-        if self.executions and resolve_schema is not None and source_schema is not None:
+        if self.executions and (resolve_schema is not None or form_service is not None) and source_schema is not None:
             self.executions[0] = CommandExecution('resolving', None, 'Resolving names...')
 
     def _capture_context(self, labels=None):
@@ -112,6 +113,7 @@ class Applier:
             labels = await load_default_record_labels(self.form_service, self.source_schema, self.related_schemas, {})
         if self.is_current():
             self.initial_display_state = self._capture_context(labels)
+            self.initial_display_ready = True
             self._publish_evaluation()
 
     async def _load_context_database(self, identity):
@@ -587,6 +589,10 @@ class Applier:
                                tree_read=None):
         from .commands.add_form import AddFormCommand
         from .commands.add_modify_form import AddModifyFormCommand
+        from .commands.add_modify_field import AddModifyFieldCommand
+        from .commands.modify_field import ModifyFieldCommand
+        from .command_execution import CommandContext
+        from .schema_resolution import resolve_command_schema
         from .commands.with_form import WithFormCommand
         from .commands.modify_form import ModifyFormCommand
         from .commands.move_form import MoveFormCommand
@@ -650,7 +656,24 @@ class Applier:
         async def resolve(schema):
             self.related_schemas.update(self.workspace.latest)
             self.related_schemas[schema.get('id')] = schema
-            return await self.resolve_schema(schema) if self.resolve_schema is not None else ExecutionResult(schema)
+            if self.resolve_schema is not None:
+                return await self.resolve_schema(schema)
+            if self.form_service is None:
+                return ExecutionResult(schema)
+            explicit_field = None
+            if current and isinstance(prepared, ModifyFieldCommand) and 'default_value' in prepared.changes:
+                context = CommandContext(exact_field_code=getattr(application, 'exact_field_code', False))
+                target = prepared._target(current, context)
+                if isinstance(target, int):
+                    explicit_field = current['elements'][target]['id']
+            elif current and isinstance(prepared, AddModifyFieldCommand) and prepared.default_value is not None:
+                target = prepared._target(current)
+                if target is not None:
+                    explicit_field = current['elements'][target]['id']
+            return await resolve_command_schema(self.form_service, schema, self.related_schemas, self.database_names,
+                self.reference_defaults, self.resolution_cache,
+                source_schema=self.workspace.baseline_forms.get(schema.get('id'), schema),
+                previous_schema=current or {}, explicit_default_field=explicit_field)
         async def lookup(command, schema):
             return await self.lookup_variable(command, schema if schema is not None else
                                               {'databaseId': self.workspace.state.active_database_id})

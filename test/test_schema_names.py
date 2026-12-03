@@ -9,7 +9,7 @@ from activity_manager.schema_change import compare_schemas
 from activity_manager.schema_names import (
     readable_resource, readable_schema, schemas_from_tree, substitute_record_id,
     load_default_record_labels,
-    schema_with_ids, unresolved_formula_references,
+    schema_with_ids, unresolved_formula_references, unresolved_reference_defaults,
 )
 from activity_manager.schema_display import underline_substitutions
 from activity_manager.resource_state import ResourceKind
@@ -259,6 +259,34 @@ class RecordLabelTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await substitute_record_id(service, 'f', 'r', {'f': {'recordLabelFieldId': 'name'}}), 'r')
         service = SimpleNamespace(query_rows=AsyncMock(side_effect=ValueError('HTTP 403')))
         self.assertEqual(await substitute_record_id(service, 'f', 'r', {'f': {'recordLabelFieldId': 'name'}}), 'r')
+
+    async def test_cloned_reference_defaults_use_current_target_and_flag_missing_records(self):
+        params = {'range': [{'formId': 'clone'}]}
+        schema = {'id': 'source', 'elements': [
+            {'type': 'reference', 'typeParameters': params, 'defaultValue': 'original:r'},
+            {'type': 'multiselectreference', 'typeParameters': deepcopy(params),
+             'defaultValue': ['original:r', 'original:missing', 'clone:r']},
+            {'type': 'reference', 'typeParameters': {'range': [{'formId': 'clone'}, {'formId': 'other'}]},
+             'defaultValue': 'original:r'},
+        ]}
+        original = deepcopy(schema)
+        related = {
+            'clone': {'label': 'Clone', 'elements': [{'id': 'key', 'key': True}]},
+            'original': {'label': 'Original', 'recordLabelFieldId': 'name'},
+        }
+        service = SimpleNamespace(query_rows=AsyncMock(side_effect=[[{'key': 'Record'}], []]))
+        labels = await load_default_record_labels(service, schema, related, {})
+        self.assertEqual([call.args[0]['rowSources'] for call in service.query_rows.await_args_list],
+                         [[{'rootFormId': 'clone'}], [{'rootFormId': 'clone'}]])
+        self.assertEqual(service.query_rows.await_args.args[0]['columns'], [{'id': 'key', 'formula': 'key'}])
+        names = readable_schema(schema, related, record_labels=labels)
+        self.assertEqual([field['defaultValue'] for field in names['elements']],
+                         ['Clone*:Record', ['Clone*:Record', 'Clone*:missing', 'Clone:Record'], 'original:r'])
+        self.assertEqual(list(unresolved_reference_defaults(schema, names)), [
+            (('elements', 1, 'defaultValue', 1), 'original:missing'),
+            (('elements', 2, 'defaultValue'), 'original:r'),
+        ])
+        self.assertEqual(schema, original)
 
     async def test_scalar_and_multiple_reference_defaults_and_local_schema(self):
         schema = {'id': 'f', 'recordLabelFieldId': 'name', 'elements': [

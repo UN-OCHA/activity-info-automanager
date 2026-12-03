@@ -11,7 +11,10 @@ from .models import CommandDefinition
 from ..command_execution import ExecutionResult
 from ..command_parser import command_error, parse_literal_parameters
 from ..functions import FunctionCall, FunctionContext, evaluate_function, validate_function
-from ..field_parameters import FIELD_ARGUMENTS, FIELD_TYPES_BY_CASE, FIELD_VARIANTS, field_type_error
+from ..field_parameters import (
+    FIELD_ARGUMENTS, FIELD_TYPES_BY_CASE, FIELD_VARIANTS, field_type_error,
+    has_file_capture, set_attachment_file_types,
+)
 from .add_field import AddFieldCommand, literal_syntax
 from ..schema_identity import pending_row_id, schema_identities
 from ..schema_names import readable_schema
@@ -134,7 +137,7 @@ TYPE_PROPERTIES = {
     'units': 'units', 'input_mask': 'inputMask', 'prefix_formula': 'prefixFormula',
     'calculation_formula': 'formula', 'indentation_level': 'indentationLevel',
     'upload_type': 'captureMethods', 'allowed_file_types': 'fileTypes',
-    'geo_accuracy': 'requiredAccuracy',
+    'geo_accuracy': 'requiredAccuracy', 'manual_entry_allowed': 'manualEntryAllowed',
 }
 
 
@@ -332,6 +335,7 @@ def apply_edits(command, target, schema, reserved=None):
     params = target.get('typeParameters') or {}
     if not isinstance(params, dict):
         raise ValueError('Field typeParameters must be an object.')
+    had_file_capture = has_file_capture(params)
     params = deepcopy(params)
     for key, value in command.changes.items():
         if key in DIRECT_PROPERTIES:
@@ -340,11 +344,17 @@ def apply_edits(command, target, schema, reserved=None):
                     'cardinality': command.field_variant})
                 value = helper._default_value(value)
             set_or_remove(target, DIRECT_PROPERTIES[key], value)
-        elif key in TYPE_PROPERTIES:
+        elif key in TYPE_PROPERTIES and key != 'allowed_file_types':
             set_or_remove(params, TYPE_PROPERTIES[key], value)
         elif key in ('hide_from_entry', 'hide_in_table'):
             set_or_remove(target, 'dataEntryVisible' if key == 'hide_from_entry' else 'tableVisible',
                           None if value is None else not value)
+    if {'allowed_file_types', 'upload_type'} & command.changes.keys():
+        previous_types = params.get('fileTypes') if had_file_capture else None
+        file_types = command.changes.get('allowed_file_types', previous_types)
+        if command.changes.get('allowed_file_types') and not has_file_capture(params):
+            raise ValueError('Allowed file types require FILE upload capture.')
+        set_attachment_file_types(params, file_types)
     if 'option_list' in command.changes:
         options = command.changes['option_list']
         if options is None:
@@ -407,9 +417,6 @@ def validate_result(command, target, schema, target_index):
             raise ValueError('Indentation level must be between 0 and 3.')
     if 'geo_accuracy' in command.changes and params.get('requiredAccuracy', 0) < 0:
         raise ValueError('Geo accuracy must be non-negative.')
-    if {'allowed_file_types', 'upload_type'} & command.changes.keys():
-        if params.get('fileTypes') and 'captureMethods' in params and 'FILE' not in params['captureMethods']:
-            raise ValueError('Allowed file types require FILE upload capture.')
     if {'required', 'hide_from_entry'} & command.changes.keys():
         if target.get('required') is True and target.get('dataEntryVisible') is False:
             raise ValueError('A field hidden from entry cannot be required.')
@@ -428,6 +435,8 @@ def validate_result(command, target, schema, target_index):
 
 def validate_edit(definition, value, *, allow_functions=True):
     """Check literal structure only; schema-dependent validity is deferred."""
+    if definition.key == 'upload_type' and (error := definition.validate(value)):
+        raise ValueError(error)
     if isinstance(value, FunctionCall):
         parameter = FUNCTION_PARAMETERS.get(definition.key)
         if parameter is None or not allow_functions:
