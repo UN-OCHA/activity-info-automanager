@@ -38,7 +38,7 @@ def parse_with_database(text, call):
 
 
 WITH_DATABASE = CommandCreatorDefinition(
-    key='with_database', label='With Database', create_command=lambda values: WithDatabaseCommand(**values),
+    key='with_database', label='With database', create_command=lambda values: WithDatabaseCommand(**values),
     parameters=(ParameterDefinition('database', 'Database Name', 'combobox',
                                     required=True, option_source='database_names'),),
 )

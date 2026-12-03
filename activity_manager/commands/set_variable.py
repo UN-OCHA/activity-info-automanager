@@ -18,6 +18,7 @@ DATA_LOOKUP = 'data lookup'
 LOOKUP_MODES = ('first', 'all', 'unique')
 DEFAULT_SEPARATOR = '|'
 MAX_SEPARATOR_LENGTH = 3
+SORT_DIRECTIONS = ('ASC', 'DESC')
 
 
 def variable_text(value):
@@ -34,6 +35,27 @@ def name_error(value):
         return 'Variable name must start with a letter or underscore and contain only ASCII letters, digits, and underscores.'
 
 
+def lookup_filter(referenced_form, formula, filter_formula):
+    for label, value in (('referencedForm', referenced_form), ('returnFormula', formula)):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f'Data lookup method requires nonblank {label}.')
+    if filter_formula is not None and not isinstance(filter_formula, str):
+        raise ValueError('Filter formula must be text.')
+    return filter_formula if filter_formula and filter_formula.strip() else None
+
+
+def lookup_sort(formula, direction):
+    if formula is not None and (not isinstance(formula, str) or not formula.strip()):
+        raise ValueError('Sort formula must be nonblank text.')
+    if direction is not None:
+        if formula is None:
+            raise ValueError('Sort direction requires a sort formula.')
+        if not isinstance(direction, str) or direction.upper() not in SORT_DIRECTIONS:
+            raise ValueError('Sort direction must be ASC or DESC.')
+        return direction.upper()
+    return 'ASC' if formula is not None else None
+
+
 @dataclass(frozen=True)
 class SetVariableCommand:
     name: str
@@ -44,6 +66,8 @@ class SetVariableCommand:
     return_formula: str | None = None
     mode: str | None = None
     separator: str | None = None
+    sort_formula: str | None = None
+    sort_direction: str | None = None
 
     def __post_init__(self):
         error = name_error(self.name)
@@ -68,20 +92,16 @@ class SetVariableCommand:
             if not isinstance(self.separator, str) or len(self.separator) > MAX_SEPARATOR_LENGTH:
                 raise ValueError(f'Separator must be text of at most {MAX_SEPARATOR_LENGTH} characters.')
         if self.method == 'literal':
+            if self.sort_formula is not None or self.sort_direction is not None:
+                raise ValueError('Sort options require the data lookup method.')
             object.__setattr__(self, 'value', variable_text(self.value))
             if any(value is not None for value in (self.referenced_form, self.filter, self.return_formula)):
                 raise ValueError('Literal method only accepts value.')
         else:
             if self.value is not None:
                 raise ValueError('Data lookup method does not accept value.')
-            for label, value in [('referencedForm', self.referenced_form), ('returnFormula', self.return_formula)]:
-                if not isinstance(value, str) or not value.strip():
-                    raise ValueError(f'Data lookup method requires nonblank {label}.')
-            if self.filter is not None:
-                if not isinstance(self.filter, str):
-                    raise ValueError('Filter formula must be text.')
-                if not self.filter.strip():
-                    object.__setattr__(self, 'filter', None)
+            object.__setattr__(self, 'filter', lookup_filter(self.referenced_form, self.return_formula, self.filter))
+            object.__setattr__(self, 'sort_direction', lookup_sort(self.sort_formula, self.sort_direction))
 
     def to_syntax(self):
         values = {'name': self.name, 'method': self.method}
@@ -92,6 +112,8 @@ class SetVariableCommand:
             if self.filter is not None:
                 values['filter'] = self.filter
             values.update(returnFormula=self.return_formula, mode=self.mode)
+            if self.sort_formula is not None:
+                values.update(sortFormula=self.sort_formula, sortDirection=self.sort_direction)
         if self.separator is not None:
             values['separator'] = self.separator
         return 'SetVariable(' + ', '.join(f'{key}={json.dumps(value, ensure_ascii=False)}' for key, value in values.items()) + ')'
@@ -139,8 +161,12 @@ async def query_variable(service, command, schema, related_schemas=None):
         'rowSources': [{'rootFormId': form_id}],
         'columns': [{'id': 'value', 'formula': command.return_formula}],
     }
+    if getattr(command, 'include_record_id', False):
+        query['columns'].append({'id': '_id', 'formula': '_id'})
     if command.filter is not None:
         query['filter'] = command.filter
+    if command.sort_formula is not None:
+        query['sort'] = [{'formula': command.sort_formula, 'dir': command.sort_direction}]
     return await service.query_rows(query)
 
 
@@ -155,11 +181,15 @@ def parse_set_variable(text, call):
         'name': str, 'method': str, 'value': (str, int, float, bool),
         'referencedForm': str, 'filter': str, 'returnFormula': str,
         'mode': str, 'separator': str, 'multiple': bool,
+        'sortFormula': str, 'sortDirection': str,
     }, required={'name', 'method'}, allow_empty={'filter', 'separator'})
     if 'referencedForm' in values:
         values['referenced_form'] = values.pop('referencedForm')
     if 'returnFormula' in values:
         values['return_formula'] = values.pop('returnFormula')
+    for argument, key in (('sortFormula', 'sort_formula'), ('sortDirection', 'sort_direction')):
+        if argument in values:
+            values[key] = values.pop(argument)
     if 'multiple' in values:
         multiple = values.pop('multiple')
         if 'mode' in values:
@@ -181,6 +211,10 @@ SET_VARIABLE = CommandCreatorDefinition(
                 visible_when=LOOKUP, required_when=LOOKUP),
         P('filter', 'Filter formula', 'text', visible_when=LOOKUP, initially_active=True, blank_action='unset'),
         P('return_formula', 'Return formula', 'text', visible_when=LOOKUP, required_when=LOOKUP),
+        P('sort_formula', 'Sort formula', 'text', visible_when=LOOKUP, initially_active=True, blank_action='unset'),
+        P('sort_direction', 'Sort direction', 'single_select', options=SORT_DIRECTIONS, default='ASC',
+          visible_when=lambda values: values.get('method') == DATA_LOOKUP and bool((values.get('sort_formula') or '').strip()),
+          initially_active=True),
         P('mode', 'Mode', 'single_select', options=LOOKUP_MODES, default='first',
           option_labels={mode: mode.title() for mode in LOOKUP_MODES}, visible_when=LOOKUP, required_when=LOOKUP),
         P('separator', 'Separator', 'text', default=DEFAULT_SEPARATOR, initially_active=True,

@@ -3,6 +3,7 @@
 from dataclasses import replace
 
 from .move_field import MOVE_FIELD
+from ..schema_identity import field_code_template_error
 
 from ..field_parameters import (
     configure_field_parameters,
@@ -17,7 +18,7 @@ from ..field_parameters import (
 ADD_FIELD_PARAMETER_OVERRIDES = {
     'field_type': {'required': True, 'default': 'FREE_TEXT'},
     'field_variant': {'required_when': variant_required, 'default': 'text'},
-    'field_code': {'required': True},
+    'field_code': {'required': True, 'validate': field_code_template_error},
     'label': {'required': True},
     'required': {'required': True, 'default': False},
     'barcode': {'visible_when': lambda values: False},
