@@ -315,10 +315,21 @@ def generate_commands(model, initial=None, *, mapping=None, options=ComparisonOp
         for i, field in enumerate(initial_fields):
             if i not in used:
                 syntax.append(DeleteFieldCommand(renamed.get(i, field_selector(field))).to_syntax())
-    label_id = model.get('recordLabelFieldId')
-    label = next((field_selector(field) for field in model_fields if field.get('id') == label_id), '')
-    syntax.append(ModifyFormCommand(True, new_name=initial['label'] if initial else None,
-                                    record_label_field_id=label).to_syntax())
+    model_label_id = model.get('recordLabelFieldId')
+    initial_label_id = (initial or {}).get('recordLabelFieldId')
+    name_change = model['label'] if initial and initial['label'] != model['label'] else None
+    record_label_change = None
+    if model_label_id:
+        for field, match in zip(model_fields, mapping):
+            if field.get('id') == model_label_id:
+                if match is None or initial_fields[match].get('id') != initial_label_id:
+                    record_label_change = field_selector(field)
+                break
+    elif initial_label_id:
+        record_label_change = ''
+    if name_change is not None or record_label_change is not None:
+        syntax.append(ModifyFormCommand(True, new_name=name_change,
+                                        record_label_field_id=record_label_change).to_syntax())
     if options.use_add_modify:
         # Keep the generated add arguments, including their normalized values.
         replacements = {'AddForm': 'AddModifyForm', 'AddField': 'AddModifyField'}

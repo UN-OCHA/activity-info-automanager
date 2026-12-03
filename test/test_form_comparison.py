@@ -112,8 +112,39 @@ class ComparisonTests(unittest.TestCase):
         model = form('model', [field('A')])
         with self.assertRaises(ValueError):
             generate_commands(model, model)
-        self.assertIsInstance(generate_commands(model, model,
-            options=ComparisonOptions(create_new=True))[0], AddFormCommand)
+        commands = generate_commands(model, model, options=ComparisonOptions(create_new=True))
+        self.assertIsInstance(commands[0], AddFormCommand)
+        self.assertFalse(any(isinstance(command, ModifyFormCommand) for command in commands))
+
+    def test_form_changes_use_mapped_record_label_identity(self):
+        initial = form('initial', [field('A')], recordLabelFieldId='id_A')
+        model = form('model', [{**field('A'), 'id': 'model_a'}], recordLabelFieldId='model_a')
+        model['label'] = initial['label']
+        self.assertEqual(generate_commands(model, initial), [])
+
+        model.pop('recordLabelFieldId')
+        self.assertEqual(generate_commands(model, initial),
+                         [ModifyFormCommand(True, record_label_field_id='')])
+        initial.pop('recordLabelFieldId')
+        self.assertEqual(generate_commands(model, initial), [])
+
+        model['recordLabelFieldId'] = 'model_a'
+        self.assertEqual(generate_commands(model, initial),
+                         [ModifyFormCommand(True, record_label_field_id='A')])
+
+    def test_new_record_label_field_is_set_even_if_model_id_matches_old_field(self):
+        initial = form('initial', [field('A')], recordLabelFieldId='id_A')
+        model = form('model', [field('A')], recordLabelFieldId='id_A')
+        model['label'] = initial['label']
+        commands = generate_commands(model, initial, mapping=[None])
+        self.assertEqual(commands[-1], ModifyFormCommand(True, record_label_field_id='A'))
+        result = initial
+        for command in commands:
+            applied = command.execute(result)
+            self.assertFalse(applied.application_failed, applied.message)
+            result = applied.schema
+        self.assertEqual(result['recordLabelFieldId'], result['elements'][0]['id'])
+        self.assertNotEqual(result['recordLabelFieldId'], 'id_A')
 
     def test_preserve_order_inserts_new_fields_after_previous_model_field(self):
         model = form('model', [field('A'), field('B'), field('C')])
@@ -124,7 +155,7 @@ class ComparisonTests(unittest.TestCase):
         self.assertFalse(any(isinstance(c, DeleteFieldCommand) for c in commands))
         added = next(c for c in commands if isinstance(c, AddFieldCommand))
         self.assertEqual((added.field_code, added.position, added.before_after_field), ('B', 'After field', 'A'))
-        self.assertEqual(commands[-1].new_name, 'Initial')
+        self.assertEqual(commands[-1], ModifyFormCommand(True, new_name='Model'))
 
     def test_ordering_and_code_renames_apply_to_result(self):
         model = form('model', [field('A'), field('B'), field('C')], recordLabelFieldId='id_C')
@@ -137,7 +168,7 @@ class ComparisonTests(unittest.TestCase):
             result = applied.schema
         self.assertEqual([f['code'] for f in result['elements']], ['A', 'B', 'C'])
         self.assertEqual(result['recordLabelFieldId'], 'id_C')
-        self.assertEqual(result['label'], 'Initial')
+        self.assertEqual(result['label'], 'Model')
 
     def test_projected_order_skips_moves_after_adds_moves_and_pending_deletions(self):
         model = form('model', [field('A'), field('B'), field('C'), field('D')])
